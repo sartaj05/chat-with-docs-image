@@ -173,12 +173,35 @@ class DurableStorage:
                         """
                     )
                     cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_answer_feedback (
+                            feedback_id TEXT PRIMARY KEY,
+                            response_id TEXT NOT NULL,
+                            workspace_id TEXT NOT NULL,
+                            username TEXT,
+                            collection_name TEXT NOT NULL,
+                            question TEXT NOT NULL,
+                            answer TEXT NOT NULL,
+                            rating TEXT NOT NULL,
+                            citation_validation JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            model TEXT,
+                            search_mode TEXT,
+                            retrieval_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
                         "ON app_documents(workspace_id, collection_name)"
                     )
                     cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_processing_jobs_scope_idx "
                         "ON app_processing_jobs(workspace_id, updated_at DESC)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS app_answer_feedback_scope_idx "
+                        "ON app_answer_feedback(workspace_id, created_at DESC)"
                     )
             self._schema_initialized = True
         except Exception as error:
@@ -515,6 +538,45 @@ class DurableStorage:
                     return [dict(row) for row in cursor.fetchall()]
         except Exception as db_error:
             raise DurableStorageError(f"Could not list processing jobs from PostgreSQL: {db_error}") from db_error
+
+    def save_answer_feedback(self, feedback: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_answer_feedback(
+                            feedback_id, response_id, workspace_id, username,
+                            collection_name, question, answer, rating,
+                            citation_validation, model, search_mode, retrieval_settings
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
+                        ON CONFLICT (feedback_id) DO UPDATE SET
+                            rating = EXCLUDED.rating,
+                            citation_validation = EXCLUDED.citation_validation,
+                            model = EXCLUDED.model,
+                            search_mode = EXCLUDED.search_mode,
+                            retrieval_settings = EXCLUDED.retrieval_settings
+                        """,
+                        (
+                            feedback["feedback_id"],
+                            feedback["response_id"],
+                            feedback["workspace_id"],
+                            feedback.get("username"),
+                            feedback["collection_name"],
+                            feedback["question"],
+                            feedback["answer"],
+                            feedback["rating"],
+                            json.dumps(feedback.get("citation_validation", {}), ensure_ascii=False),
+                            feedback.get("model", ""),
+                            feedback.get("search_mode", ""),
+                            json.dumps(feedback.get("retrieval_settings", {}), ensure_ascii=False),
+                        )
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save answer feedback to PostgreSQL: {db_error}") from db_error
 
     def _get_r2_client(self):
         if not self.r2_enabled:

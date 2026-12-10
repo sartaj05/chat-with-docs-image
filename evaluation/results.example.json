@@ -1,0 +1,37 @@
+[
+  {
+    "case_id": "eligibility-basics",
+    "retrieved_sources": [
+      "handbook.txt#1"
+    ],
+    "source_documents": [
+      {
+        "id": "handbook.txt#1",
+        "page_content": "Applicants must submit a completed form, proof of identity, and proof of address."
+      }
+    ],
+    "answer": "Applicants must submit a completed form and proof of identity [1].",
+    "latency_ms": 120
+  },
+  {
+    "case_id": "retention-policy",
+    "retrieved_sources": [
+      "policy.txt#4"
+    ],
+    "source_documents": [
+      {
+        "id": "policy.txt#4",
+        "page_content": "Uploaded files are retained for 90 days after the last activity."
+      }
+    ],
+    "answer": "Files are retained for 90 days after the last activity [1].",
+    "latency_ms": 140
+  },
+  {
+    "case_id": "unsupported-question",
+    "retrieved_sources": [],
+    "source_documents": [],
+    "answer": "I could not find this information in the uploaded document.",
+    "latency_ms": 80
+  }
+]

@@ -1,0 +1,63 @@
+[
+  {
+    "id": "eligibility-basics",
+    "question": "What must an applicant submit?",
+    "documents": [
+      {
+        "id": "handbook.txt#1",
+        "text": "Applicants must submit a completed form, proof of identity, and proof of address."
+      },
+      {
+        "id": "faq.txt#2",
+        "text": "Support is available by email Monday through Friday."
+      }
+    ],
+    "expected_sources": [
+      "handbook.txt#1"
+    ],
+    "expected_answer_keywords": [
+      "completed form",
+      "proof of identity",
+      "proof of address"
+    ]
+  },
+  {
+    "id": "retention-policy",
+    "question": "How long are uploaded files retained?",
+    "documents": [
+      {
+        "id": "policy.txt#4",
+        "text": "Uploaded files are retained for 90 days after the last activity, unless a workspace administrator deletes them earlier."
+      },
+      {
+        "id": "security.txt#3",
+        "text": "All stored files are encrypted in transit and at rest."
+      }
+    ],
+    "expected_sources": [
+      "policy.txt#4"
+    ],
+    "expected_answer_keywords": [
+      "90 days",
+      "last activity"
+    ]
+  },
+  {
+    "id": "unsupported-question",
+    "question": "What is the phone number for the office?",
+    "documents": [
+      {
+        "id": "contact.txt#1",
+        "text": "The office address is listed in the customer portal."
+      },
+      {
+        "id": "hours.txt#2",
+        "text": "The office is open from 9 AM to 5 PM on weekdays."
+      }
+    ],
+    "expected_sources": [],
+    "expected_answer_keywords": [
+      "could not find"
+    ]
+  }
+]

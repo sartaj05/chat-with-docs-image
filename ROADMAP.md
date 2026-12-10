@@ -146,6 +146,8 @@ Exit criteria:
 
 Goal: measure and improve answer quality instead of relying only on manual testing.
 
+Status: Helpful / Not helpful feedback, durable feedback storage, citation reference and lexical-support checks, untrusted-document prompt guards, and a versioned evaluation dataset with an offline scoring command are implemented. Provider-backed evaluation runs and larger production datasets remain follow-up work.
+
 Code changes:
 
 - Add Helpful, Not helpful, and Incorrect citation feedback controls.

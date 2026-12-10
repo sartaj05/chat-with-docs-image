@@ -117,7 +117,7 @@ Run this test with a small sample PDF or image after every deployment:
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py
 python -m pytest -q
 ```
 

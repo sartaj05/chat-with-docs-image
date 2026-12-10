@@ -33,6 +33,8 @@ Implemented feature areas:
 - Gemini Cloud or Ollama Offline provider selection.
 - Streaming answers with `st.write_stream`.
 - Optional layout-aware OCR that preserves detected block, paragraph, and line order.
+- RAG quality checks with citation validation, prompt-injection guards, and Helpful / Not helpful feedback.
+- Versioned offline RAG evaluation cases and scoring via `python rag_evaluation.py`.
 - Local account registration, login, logout, isolated workspaces, and persisted chat history.
 
 Authentication supports local SQLite accounts with PBKDF2 password hashes and Streamlit OIDC. The OIDC flow uses the unnamed `[auth]` provider from `.streamlit/secrets.toml`; deployment configuration is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
