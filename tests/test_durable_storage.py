@@ -26,3 +26,12 @@ def test_vector_and_object_key_helpers():
     assert storage.object_key("alice@example.com", "research notes", "sources", "my file.pdf") == (
         "alice_example.com/research_notes/sources/my_file.pdf"
     )
+
+
+def test_auth0_subject_maps_to_stable_workspace_user_id():
+    first = DurableStorage.identity_user_id("auth0|user-123")
+    second = DurableStorage.identity_user_id("auth0|user-123")
+
+    assert first == second
+    assert first.startswith("usr_")
+    assert len(first) == 36

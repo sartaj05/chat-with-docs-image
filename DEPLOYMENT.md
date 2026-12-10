@@ -46,6 +46,16 @@ The application uses the unnamed `[auth]` provider and calls `st.login()`. Do no
 
 Never commit `.streamlit/secrets.toml`, API keys, OAuth client secrets, or cookie secrets. Use [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) only as a placeholder template.
 
+### Auth0 workspace membership
+
+For production, use Auth0 as the OIDC provider and set the provider metadata URL to:
+
+    https://YOUR_AUTH0_DOMAIN/.well-known/openid-configuration
+
+The application stores the OIDC subject claim as a durable identity in PostgreSQL. The first sign-in provisions an owner workspace. Owners and admins can add another Auth0 subject to the active workspace and assign admin, editor, or viewer access. Members can switch between workspaces available to their identity.
+
+Password recovery and MFA should be enabled in Auth0. The Streamlit application does not store or reset Auth0 passwords.
+
 ### 4. Redeploy and verify
 
 Save the secrets, then reboot or redeploy the app. Confirm that:
@@ -124,10 +134,11 @@ Run this test with a small sample PDF or image after every deployment:
 6. Download an export.
 7. Log out and confirm that the sign-in page returns.
 8. Reboot the app and verify the expected persistence behavior for the selected host.
-9. With the worker stack enabled, upload a larger sample and verify the job remains visible after a browser refresh.
-10. Force a worker failure in a staging environment and verify automatic retry plus the manual retry action.
-11. Configure SENTRY_DSN in staging and confirm one test error appears in the correct Sentry environment.
-12. Confirm structured logs include latency and model-usage events without document text or credentials.
+9. Sign in with a second Auth0 account, add its subject from the Security & access panel, and verify the assigned role.
+10. With the worker stack enabled, upload a larger sample and verify the job remains visible after a browser refresh.
+11. Force a worker failure in a staging environment and verify automatic retry plus the manual retry action.
+12. Configure SENTRY_DSN in staging and confirm one test error appears in the correct Sentry environment.
+13. Confirm structured logs include latency and model-usage events without document text or credentials.
 
 ## Local validation before deployment
 

@@ -211,6 +211,41 @@ class DurableStorage:
                         """
                     )
                     cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_identities (
+                            user_id TEXT PRIMARY KEY,
+                            auth_subject TEXT UNIQUE NOT NULL,
+                            email TEXT,
+                            display_name TEXT,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_workspaces (
+                            workspace_id TEXT PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            owner_user_id TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_workspace_memberships (
+                            workspace_id TEXT NOT NULL,
+                            user_id TEXT NOT NULL,
+                            role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'editor', 'viewer')),
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            PRIMARY KEY(workspace_id, user_id)
+                        )
+                        """
+                    )
+                    cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
                         "ON app_documents(workspace_id, collection_name)"
                     )
@@ -225,6 +260,10 @@ class DurableStorage:
                     cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_model_usage_scope_idx "
                         "ON app_model_usage(workspace_id, created_at DESC)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS app_workspace_memberships_user_idx "
+                        "ON app_workspace_memberships(user_id, workspace_id)"
                     )
             self._schema_initialized = True
         except Exception as error:
@@ -637,6 +676,222 @@ class DurableStorage:
                     )
         except Exception as db_error:
             raise DurableStorageError(f"Could not save model usage to PostgreSQL: {db_error}") from db_error
+
+    @staticmethod
+    def identity_user_id(auth_subject: str) -> str:
+        return "usr_" + hashlib.sha256(auth_subject.encode("utf-8")).hexdigest()[:32]
+
+    def ensure_workspace_for_identity(
+        self,
+        default_workspace_id: str,
+        workspace_name: str,
+        auth_subject: str,
+        email: str = "",
+        display_name: str = "",
+    ) -> Dict[str, Any]:
+        if not self.postgres_enabled:
+            return {
+                "user_id": self.identity_user_id(auth_subject),
+                "workspace_id": default_workspace_id,
+            }
+        self.initialize_schema()
+        user_id = self.identity_user_id(auth_subject)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_identities(user_id, auth_subject, email, display_name)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (auth_subject) DO UPDATE SET
+                            email = EXCLUDED.email,
+                            display_name = EXCLUDED.display_name,
+                            updated_at = NOW()
+                        """,
+                        (user_id, auth_subject, email or None, display_name or None)
+                    )
+                    cursor.execute(
+                        """
+                        SELECT workspace_id
+                        FROM app_workspace_memberships
+                        WHERE user_id = %s
+                        ORDER BY created_at
+                        """,
+                        (user_id,)
+                    )
+                    memberships = [row["workspace_id"] for row in cursor.fetchall()]
+                    if not memberships:
+                        cursor.execute(
+                            """
+                            SELECT owner_user_id
+                            FROM app_workspaces
+                            WHERE workspace_id = %s
+                            """,
+                            (default_workspace_id,)
+                        )
+                        existing_workspace = cursor.fetchone()
+                        cursor.execute(
+                            """
+                            INSERT INTO app_workspaces(workspace_id, name, owner_user_id)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (workspace_id) DO NOTHING
+                            """,
+                            (default_workspace_id, workspace_name, user_id)
+                        )
+                        cursor.execute(
+                            """
+                            INSERT INTO app_workspace_memberships(workspace_id, user_id, role)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (workspace_id, user_id) DO NOTHING
+                            """,
+                            (
+                                default_workspace_id,
+                                user_id,
+                                "viewer" if existing_workspace else "owner",
+                            )
+                        )
+                        memberships = [default_workspace_id]
+                    return {"user_id": user_id, "workspace_id": memberships[0]}
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not provision workspace identity: {db_error}") from db_error
+
+    def list_user_workspaces(self, user_id: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT w.workspace_id, w.name, m.role
+                        FROM app_workspace_memberships AS m
+                        JOIN app_workspaces AS w ON w.workspace_id = m.workspace_id
+                        WHERE m.user_id = %s
+                        ORDER BY w.name
+                        """,
+                        (user_id,)
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not list user workspaces: {db_error}") from db_error
+
+    def get_workspace_role(self, workspace_id: str, user_id: str) -> str:
+        if not self.postgres_read_enabled:
+            return "viewer"
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT role
+                        FROM app_workspace_memberships
+                        WHERE workspace_id = %s AND user_id = %s
+                        """,
+                        (workspace_id, user_id)
+                    )
+                    row = cursor.fetchone()
+                    return row["role"] if row and row["role"] in {"owner", "admin", "editor", "viewer"} else "viewer"
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not load workspace role: {db_error}") from db_error
+
+    def list_workspace_members(self, workspace_id: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT m.user_id, i.auth_subject, i.email, i.display_name, m.role
+                        FROM app_workspace_memberships AS m
+                        JOIN app_identities AS i ON i.user_id = m.user_id
+                        WHERE m.workspace_id = %s
+                        ORDER BY CASE m.role
+                            WHEN 'owner' THEN 0
+                            WHEN 'admin' THEN 1
+                            WHEN 'editor' THEN 2
+                            ELSE 3
+                        END, COALESCE(i.email, i.auth_subject)
+                        """,
+                        (workspace_id,)
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not list workspace members: {db_error}") from db_error
+
+    def add_workspace_member(
+        self,
+        workspace_id: str,
+        auth_subject: str,
+        email: str = "",
+        display_name: str = "",
+        role: str = "viewer",
+    ) -> str:
+        if role not in {"owner", "admin", "editor", "viewer"}:
+            raise DurableStorageError("Unknown workspace role.")
+        if role == "owner":
+            raise DurableStorageError("The owner role is assigned only when a workspace is created.")
+        if not self.postgres_enabled:
+            raise DurableStorageError("PostgreSQL workspace memberships are not enabled.")
+        self.initialize_schema()
+        user_id = self.identity_user_id(auth_subject)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_identities(user_id, auth_subject, email, display_name)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (auth_subject) DO UPDATE SET
+                            email = EXCLUDED.email,
+                            display_name = EXCLUDED.display_name,
+                            updated_at = NOW()
+                        """,
+                        (user_id, auth_subject, email or None, display_name or None)
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO app_workspace_memberships(workspace_id, user_id, role)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (workspace_id, user_id) DO UPDATE SET
+                            updated_at = NOW()
+                        """,
+                        (workspace_id, user_id, role)
+                    )
+            return user_id
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not add workspace member: {db_error}") from db_error
+
+    def set_workspace_member_role(self, workspace_id: str, user_id: str, role: str) -> None:
+        if role not in {"owner", "admin", "editor", "viewer"}:
+            raise DurableStorageError("Unknown workspace role.")
+        if role == "owner":
+            raise DurableStorageError("The owner role is assigned only when a workspace is created.")
+        if not self.postgres_enabled:
+            raise DurableStorageError("PostgreSQL workspace memberships are not enabled.")
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        UPDATE app_workspace_memberships
+                        SET role = %s, updated_at = NOW()
+                        WHERE workspace_id = %s
+                          AND user_id = %s
+                          AND NOT (role = 'owner' AND %s <> 'owner')
+                        """,
+                        (role, workspace_id, user_id, role)
+                    )
+                    if cursor.rowcount != 1:
+                        raise DurableStorageError("The owner role cannot be demoted or the member was not found.")
+        except DurableStorageError:
+            raise
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not update workspace role: {db_error}") from db_error
 
     def _get_r2_client(self):
         if not self.r2_enabled:

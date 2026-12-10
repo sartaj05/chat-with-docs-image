@@ -36,7 +36,7 @@ Current limitations:
 - Users and chat history are stored in local SQLite and JSON files.
 - Collections and FAISS indexes are stored on the local filesystem.
 - File processing uses the Streamlit request cycle by default; the RQ path is available when production queue, database, and object storage are configured.
-- There is no role model, password recovery, rate limiting, audit trail, or MFA.
+- Local fallback roles and production PostgreSQL workspace memberships are available; password recovery and MFA remain provider-managed through Auth0.
 - External Gemini and Ollama tests are opt-in.
 
 ## Phase 0: deployment completion
@@ -60,6 +60,8 @@ Exit criteria:
 ## Phase 1: security and account lifecycle
 
 Goal: replace the current basic account lifecycle with production-grade identity and authorization.
+
+Status: Auth0/OIDC subjects are provisioned as durable identities, first login creates an owner workspace, members can switch workspaces, and owner/admin users can add members and assign editor/viewer/admin roles. Provider-managed password recovery and MFA configuration remain deployment tasks.
 
 Code changes:
 

@@ -671,6 +671,16 @@ def initialize_session_state():
         st.session_state.authenticated_user = None
     if "auth_source" not in st.session_state:
         st.session_state.auth_source = None
+    if "auth_subject" not in st.session_state:
+        st.session_state.auth_subject = None
+    if "auth_email" not in st.session_state:
+        st.session_state.auth_email = None
+    if "auth_display_name" not in st.session_state:
+        st.session_state.auth_display_name = None
+    if "workspace_user_id" not in st.session_state:
+        st.session_state.workspace_user_id = None
+    if "active_workspace_id" not in st.session_state:
+        st.session_state.active_workspace_id = None
     if "authenticated_at" not in st.session_state:
         st.session_state.authenticated_at = None
     if "last_activity_at" not in st.session_state:
@@ -787,7 +797,7 @@ def audit_event(action: str, username: str = None, target: str = "", details: Di
         connection.commit()
     try:
         durable_storage.save_audit_event(
-            workspace_id=sanitize_collection_name(actor) if actor else None,
+            workspace_id=get_storage_workspace_id() if actor else None,
             username=actor,
             action=action,
             target=target,
@@ -841,10 +851,83 @@ def get_user_security(username: str) -> Dict[str, Any]:
     }
 
 
+def durable_memberships_enabled() -> bool:
+    return durable_storage.postgres_read_enabled
+
+
+def current_auth_subject() -> str:
+    subject = st.session_state.get("auth_subject")
+    if subject:
+        return subject
+    username = st.session_state.get("authenticated_user") or "anonymous"
+    return f"local:{sanitize_collection_name(username)}"
+
+
+def sync_production_workspace() -> None:
+    if not durable_memberships_enabled() or not st.session_state.get("authenticated_user"):
+        return
+    username = st.session_state.get("authenticated_user")
+    default_workspace_id = sanitize_collection_name(username)
+    display_name = st.session_state.get("auth_display_name") or username
+    try:
+        identity = durable_storage.ensure_workspace_for_identity(
+            default_workspace_id=default_workspace_id,
+            workspace_name=f"{display_name}'s workspace",
+            auth_subject=current_auth_subject(),
+            email=st.session_state.get("auth_email") or "",
+            display_name=display_name,
+        )
+        st.session_state.workspace_user_id = identity["user_id"]
+        workspaces = durable_storage.list_user_workspaces(identity["user_id"])
+        workspace_ids = {item["workspace_id"] for item in workspaces}
+        if st.session_state.get("active_workspace_id") not in workspace_ids:
+            st.session_state.active_workspace_id = identity["workspace_id"]
+    except DurableStorageError as error:
+        st.warning(f"Workspace membership storage unavailable: {error}")
+
+
+def render_workspace_selector() -> None:
+    if not durable_memberships_enabled() or not st.session_state.get("workspace_user_id"):
+        return
+    try:
+        workspaces = durable_storage.list_user_workspaces(st.session_state.workspace_user_id)
+    except DurableStorageError as error:
+        st.warning(f"Could not load workspaces: {error}")
+        return
+    if not workspaces:
+        return
+    workspace_ids = [item["workspace_id"] for item in workspaces]
+    labels = {
+        item["workspace_id"]: f"{item['name']} ({item['role']})"
+        for item in workspaces
+    }
+    active_workspace_id = st.session_state.get("active_workspace_id") or workspace_ids[0]
+    selected = st.selectbox(
+        "Workspace",
+        options=workspace_ids,
+        index=workspace_ids.index(active_workspace_id) if active_workspace_id in workspace_ids else 0,
+        format_func=lambda value: labels.get(value, value),
+        key="workspace_selector",
+    )
+    if selected != st.session_state.get("active_workspace_id"):
+        st.session_state.active_workspace_id = selected
+        set_observability_context(workspace_id=selected)
+        st.rerun()
+
+
 def get_user_role(username: str = None) -> str:
     actor = username or st.session_state.get("authenticated_user")
     if not actor:
         return "viewer"
+    if durable_memberships_enabled() and not username:
+        user_id = st.session_state.get("workspace_user_id")
+        workspace_id = st.session_state.get("active_workspace_id")
+        if user_id and workspace_id:
+            try:
+                return durable_storage.get_workspace_role(workspace_id, user_id)
+            except DurableStorageError as error:
+                st.warning(f"Could not load workspace role: {error}")
+                return "viewer"
     return get_user_security(actor)["role"]
 
 
@@ -853,9 +936,26 @@ def has_permission(permission: str, username: str = None) -> bool:
 
 
 def set_user_role(username: str, role: str, actor: str = None) -> Tuple[bool, str]:
-    clean_username = sanitize_collection_name(username)
     if role not in ROLE_PERMISSIONS:
         return False, "Unknown role."
+    if durable_memberships_enabled():
+        workspace_id = st.session_state.get("active_workspace_id")
+        if not workspace_id or not st.session_state.get("workspace_user_id"):
+            return False, "No active production workspace is available."
+        if not has_permission("manage_members"):
+            return False, "You do not have permission to manage roles."
+        try:
+            durable_storage.set_workspace_member_role(workspace_id, username, role)
+        except DurableStorageError as error:
+            return False, str(error)
+        audit_event(
+            "role_changed",
+            target=username,
+            details={"role": role, "workspace_id": workspace_id},
+        )
+        return True, f"Workspace role updated to {role}."
+
+    clean_username = sanitize_collection_name(username)
     if not has_permission("manage_members", actor):
         return False, "You do not have permission to manage roles."
     initialize_auth_database()
@@ -886,6 +986,81 @@ def render_security_controls() -> None:
     if not has_permission("manage_members"):
         return
     with st.expander("Security & access", expanded=False):
+        if durable_memberships_enabled():
+            workspace_id = st.session_state.get("active_workspace_id")
+            try:
+                members = durable_storage.list_workspace_members(workspace_id)
+            except DurableStorageError as error:
+                st.error(f"Could not load workspace members: {error}")
+                members = []
+            if members:
+                member_options = {
+                    member["user_id"]: (
+                        f"{member.get('email') or member.get('auth_subject')} "
+                        f"({member['role']})"
+                    )
+                    for member in members
+                }
+                target_user = st.selectbox(
+                    "Workspace member",
+                    list(member_options),
+                    format_func=lambda value: member_options[value],
+                    key="workspace_security_target",
+                )
+                selected_member = next(
+                    member for member in members if member["user_id"] == target_user
+                )
+                if selected_member["role"] == "owner":
+                    st.caption("The workspace owner cannot be demoted.")
+                else:
+                    editable_roles = ["admin", "editor", "viewer"]
+                    target_role = st.selectbox(
+                        "Role",
+                        editable_roles,
+                        index=editable_roles.index(selected_member["role"])
+                        if selected_member["role"] in editable_roles else 2,
+                        key="workspace_security_role",
+                    )
+                    if st.button(
+                        "Update workspace role",
+                        key="update_workspace_role",
+                        use_container_width=True,
+                    ):
+                        success, message = set_user_role(target_user, target_role)
+                        (st.success if success else st.error)(message)
+            with st.expander("Add workspace member", expanded=False):
+                st.caption("Use the Auth0 user sub claim. The member receives access after signing in.")
+                member_subject = st.text_input("Auth0 subject", key="new_member_subject")
+                member_email = st.text_input("Member email", key="new_member_email")
+                member_name = st.text_input("Member display name", key="new_member_name")
+                member_role = st.selectbox(
+                    "Initial role",
+                    ["admin", "editor", "viewer"],
+                    index=2,
+                    key="new_member_role",
+                )
+                if st.button("Add workspace member", key="add_workspace_member", use_container_width=True):
+                    if not member_subject.strip():
+                        st.error("Auth0 subject is required.")
+                    else:
+                        try:
+                            new_user_id = durable_storage.add_workspace_member(
+                                workspace_id,
+                                member_subject.strip(),
+                                email=member_email.strip(),
+                                display_name=member_name.strip(),
+                                role=member_role,
+                            )
+                            audit_event(
+                                "workspace_member_added",
+                                target=new_user_id,
+                                details={"role": member_role, "workspace_id": workspace_id},
+                            )
+                            st.success(f"Workspace member added with role {member_role}.")
+                        except DurableStorageError as error:
+                            st.error(f"Could not add workspace member: {error}")
+            return
+
         users = load_users()
         if users:
             target_user = st.selectbox("Account", sorted(users), key="security_target_user")
@@ -948,9 +1123,20 @@ def record_login_success(username: str) -> None:
     audit_event("login_success", username=clean_username)
 
 
-def set_authenticated_user(username: str, source: str) -> None:
+def set_authenticated_user(
+    username: str,
+    source: str,
+    subject: str = None,
+    email: str = None,
+    display_name: str = None,
+) -> None:
     st.session_state.authenticated_user = sanitize_collection_name(username)
     st.session_state.auth_source = source
+    st.session_state.auth_subject = subject or f"{source}:{st.session_state.authenticated_user}"
+    st.session_state.auth_email = email or ""
+    st.session_state.auth_display_name = display_name or username
+    st.session_state.workspace_user_id = None
+    st.session_state.active_workspace_id = None
     st.session_state.authenticated_at = time.time()
     st.session_state.last_activity_at = time.time()
     st.session_state.auth_notice = None
@@ -965,6 +1151,11 @@ def expire_local_session_if_needed() -> bool:
         audit_event("session_expired", username=username)
         st.session_state.authenticated_user = None
         st.session_state.auth_source = None
+        st.session_state.auth_subject = None
+        st.session_state.auth_email = None
+        st.session_state.auth_display_name = None
+        st.session_state.workspace_user_id = None
+        st.session_state.active_workspace_id = None
         st.session_state.authenticated_at = None
         st.session_state.last_activity_at = None
         st.session_state.auth_notice = "Your session expired. Please sign in again."
@@ -1017,14 +1208,28 @@ def register_user(username: str, password: str) -> Tuple[bool, str]:
     return True, "Account created."
 
 
-def get_oidc_user() -> str:
+def get_oidc_claims() -> Dict[str, str]:
     try:
         if hasattr(st, "user") and st.user.is_logged_in:
-            identity = getattr(st.user, "email", None) or getattr(st.user, "name", None) or getattr(st.user, "sub", None)
-            return sanitize_collection_name(str(identity)) if identity else ""
+            subject = getattr(st.user, "sub", None)
+            email = getattr(st.user, "email", None)
+            display_name = getattr(st.user, "name", None) or email or subject
+            identity = email or display_name or subject
+            if identity:
+                return {
+                    "subject": str(subject or identity),
+                    "email": str(email or ""),
+                    "display_name": str(display_name or identity),
+                    "identity": str(identity),
+                }
     except Exception:
-        return ""
-    return ""
+        return {}
+    return {}
+
+
+def get_oidc_user() -> str:
+    claims = get_oidc_claims()
+    return sanitize_collection_name(claims.get("identity", "")) if claims else ""
 
 
 def render_auth_gate() -> bool:
@@ -1033,13 +1238,26 @@ def render_auth_gate() -> bool:
         st.warning(st.session_state.auth_notice)
         st.session_state.auth_notice = None
 
-    oidc_user = get_oidc_user()
+    oidc_claims = get_oidc_claims()
+    oidc_user = sanitize_collection_name(oidc_claims.get("identity", "")) if oidc_claims else ""
     if oidc_user:
         if st.session_state.get("authenticated_user") != oidc_user or st.session_state.get("auth_source") != "oidc":
-            set_authenticated_user(oidc_user, "oidc")
+            set_authenticated_user(
+                oidc_user,
+                "oidc",
+                subject=oidc_claims.get("subject"),
+                email=oidc_claims.get("email"),
+                display_name=oidc_claims.get("display_name"),
+            )
             audit_event("login_success", username=oidc_user, details={"provider": "oidc"})
+        else:
+            st.session_state.auth_subject = oidc_claims.get("subject") or st.session_state.get("auth_subject")
+            st.session_state.auth_email = oidc_claims.get("email") or st.session_state.get("auth_email")
+            st.session_state.auth_display_name = oidc_claims.get("display_name") or st.session_state.get("auth_display_name")
+        sync_production_workspace()
         return True
     if st.session_state.get("authenticated_user"):
+        sync_production_workspace()
         return True
 
     st.markdown("## 🔐 Sign in to your workspace")
@@ -1072,7 +1290,13 @@ def render_auth_gate() -> bool:
                 st.error(f"Too many failed attempts. Try again in about {remaining // 60 + 1} minutes.")
             elif clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
                 record_login_success(clean_username)
-                set_authenticated_user(clean_username, "local")
+                set_authenticated_user(
+                    clean_username,
+                    "local",
+                    subject=f"local:{clean_username}",
+                    email=clean_username,
+                    display_name=clean_username,
+                )
                 st.session_state.active_collection = DEFAULT_COLLECTION
                 st.rerun()
             else:
@@ -1115,6 +1339,9 @@ def get_workspace_root() -> str:
 
 
 def get_storage_workspace_id() -> str:
+    active_workspace_id = st.session_state.get("active_workspace_id")
+    if active_workspace_id:
+        return active_workspace_id
     username = st.session_state.get("authenticated_user")
     return sanitize_collection_name(username) if username else "anonymous"
 
@@ -3374,6 +3601,11 @@ def main():
             st.session_state.authenticated_user = None
             st.session_state.chat_histories = {}
             st.session_state.auth_source = None
+            st.session_state.auth_subject = None
+            st.session_state.auth_email = None
+            st.session_state.auth_display_name = None
+            st.session_state.workspace_user_id = None
+            st.session_state.active_workspace_id = None
             st.session_state.authenticated_at = None
             st.session_state.last_activity_at = None
             if oidc_session:
@@ -3381,6 +3613,7 @@ def main():
             else:
                 st.rerun()
 
+        render_workspace_selector()
         render_security_controls()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":
