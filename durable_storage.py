@@ -1,0 +1,465 @@
+"""Optional PostgreSQL and S3-compatible storage for production deployments.
+
+The local filesystem remains the default for development. Set
+``DURABLE_STORAGE_MODE=dual-write`` while migrating, or ``postgres`` to read and
+write document metadata, vectors, file metadata, and chat history from
+PostgreSQL. Cloudflare R2 is used through its S3-compatible API when its
+credentials are configured.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+class DurableStorageError(RuntimeError):
+    """Raised when a configured production storage operation fails."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def vector_literal(values: Optional[Sequence[float]]) -> Optional[str]:
+    if values is None:
+        return None
+    return "[" + ",".join(str(float(value)) for value in values) + "]"
+
+
+def safe_object_part(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", str(value).strip()) or "unknown"
+
+
+class DurableStorage:
+    def __init__(self) -> None:
+        self.mode = os.getenv("DURABLE_STORAGE_MODE", "local").strip().lower()
+        self.database_url = os.getenv("DATABASE_URL", "").strip()
+        self.r2_endpoint_url = os.getenv("R2_ENDPOINT_URL", "").strip()
+        self.r2_bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+        self.r2_access_key_id = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+        self.r2_secret_access_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+        self.r2_region = os.getenv("R2_REGION", "auto").strip() or "auto"
+        self._schema_initialized = False
+        self._r2_client = None
+
+    @property
+    def postgres_enabled(self) -> bool:
+        return self.mode in {"dual-write", "postgres"} and bool(self.database_url)
+
+    @property
+    def postgres_read_enabled(self) -> bool:
+        return self.mode == "postgres" and bool(self.database_url)
+
+    @property
+    def r2_enabled(self) -> bool:
+        return all((
+            self.r2_endpoint_url,
+            self.r2_bucket_name,
+            self.r2_access_key_id,
+            self.r2_secret_access_key,
+        ))
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "postgres_configured": self.postgres_enabled,
+            "r2_configured": self.r2_enabled,
+        }
+
+    def _connect(self):
+        if not self.database_url:
+            raise DurableStorageError("DATABASE_URL is not configured.")
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as error:
+            raise DurableStorageError("Install psycopg[binary] to use PostgreSQL storage.") from error
+        return psycopg.connect(self.database_url, row_factory=dict_row)
+
+    def initialize_schema(self) -> None:
+        if not self.postgres_enabled or self._schema_initialized:
+            return
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_documents (
+                            id BIGSERIAL PRIMARY KEY,
+                            workspace_id TEXT NOT NULL,
+                            collection_name TEXT NOT NULL,
+                            file_name TEXT NOT NULL,
+                            chunk_number INTEGER NOT NULL,
+                            page_content TEXT NOT NULL,
+                            metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            embedding vector,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            UNIQUE(workspace_id, collection_name, file_name, chunk_number)
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_file_metadata (
+                            workspace_id TEXT NOT NULL,
+                            collection_name TEXT NOT NULL,
+                            file_name TEXT NOT NULL,
+                            metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            PRIMARY KEY(workspace_id, collection_name, file_name)
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_chat_messages (
+                            id BIGSERIAL PRIMARY KEY,
+                            workspace_id TEXT NOT NULL,
+                            collection_name TEXT NOT NULL,
+                            question TEXT NOT NULL,
+                            answer TEXT NOT NULL,
+                            sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+                            search_mode TEXT,
+                            source_query TEXT,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_audit_events (
+                            id BIGSERIAL PRIMARY KEY,
+                            workspace_id TEXT,
+                            username TEXT,
+                            action TEXT NOT NULL,
+                            target TEXT,
+                            details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_objects (
+                            object_key TEXT PRIMARY KEY,
+                            workspace_id TEXT NOT NULL,
+                            collection_name TEXT,
+                            object_kind TEXT NOT NULL,
+                            checksum TEXT,
+                            size_bytes BIGINT,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
+                        "ON app_documents(workspace_id, collection_name)"
+                    )
+            self._schema_initialized = True
+        except Exception as error:
+            raise DurableStorageError(f"PostgreSQL schema initialization failed: {error}") from error
+
+    def _workspace_scope(self, workspace_id: str, collection_name: str) -> Tuple[str, str]:
+        if not workspace_id or not collection_name:
+            raise DurableStorageError("workspace_id and collection_name are required.")
+        return workspace_id, collection_name
+
+    def save_documents(
+        self,
+        workspace_id: str,
+        collection_name: str,
+        documents: Iterable[Dict[str, Any]],
+        embeddings: Optional[Iterable[Optional[Sequence[float]]]] = None,
+    ) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
+        embedding_values = list(embeddings) if embeddings is not None else []
+        rows = list(documents)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM app_documents WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name)
+                    )
+                    for index, document in enumerate(rows):
+                        metadata = document.get("metadata", {}) or {}
+                        file_name = str(metadata.get("file_name", "Unknown"))
+                        chunk_number = int(metadata.get("chunk", index + 1) or index + 1)
+                        embedding = vector_literal(embedding_values[index]) if index < len(embedding_values) else None
+                        cursor.execute(
+                            """
+                            INSERT INTO app_documents(
+                                workspace_id, collection_name, file_name, chunk_number,
+                                page_content, metadata, embedding
+                            ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::vector)
+                            """,
+                            (
+                                workspace_id,
+                                collection_name,
+                                file_name,
+                                chunk_number,
+                                document.get("page_content", ""),
+                                json.dumps(metadata, ensure_ascii=False),
+                                embedding,
+                            )
+                        )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save documents to PostgreSQL: {error}") from error
+
+    def load_documents(self, workspace_id: str, collection_name: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT page_content, metadata
+                        FROM app_documents
+                        WHERE workspace_id = %s AND collection_name = %s
+                        ORDER BY id
+                        """,
+                        (workspace_id, collection_name)
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load documents from PostgreSQL: {error}") from error
+
+    def vector_search(
+        self,
+        workspace_id: str,
+        collection_name: str,
+        query_embedding: Sequence[float],
+        limit: int = 8,
+    ) -> List[Tuple[Dict[str, Any], float]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
+        query_vector = vector_literal(query_embedding)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT page_content, metadata,
+                               1 - (embedding <=> %s::vector) AS score
+                        FROM app_documents
+                        WHERE workspace_id = %s
+                          AND collection_name = %s
+                          AND embedding IS NOT NULL
+                        ORDER BY embedding <=> %s::vector
+                        LIMIT %s
+                        """,
+                        (query_vector, workspace_id, collection_name, query_vector, max(1, limit))
+                    )
+                    return [
+                        ({"page_content": row["page_content"], "metadata": row["metadata"]}, float(row["score"] or 0.0))
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"PostgreSQL vector search failed: {error}") from error
+
+    def save_file_metadata(self, workspace_id: str, collection_name: str, metadata: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM app_file_metadata WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name)
+                    )
+                    for file_name, item in metadata.items():
+                        cursor.execute(
+                            """
+                            INSERT INTO app_file_metadata(workspace_id, collection_name, file_name, metadata)
+                            VALUES (%s, %s, %s, %s::jsonb)
+                            """,
+                            (workspace_id, collection_name, file_name, json.dumps(item or {}, ensure_ascii=False))
+                        )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save file metadata to PostgreSQL: {error}") from error
+
+    def load_file_metadata(self, workspace_id: str, collection_name: str) -> Dict[str, Any]:
+        if not self.postgres_read_enabled:
+            return {}
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT file_name, metadata FROM app_file_metadata WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name)
+                    )
+                    return {row["file_name"]: row["metadata"] or {} for row in cursor.fetchall()}
+        except Exception as error:
+            raise DurableStorageError(f"Could not load file metadata from PostgreSQL: {error}") from error
+
+    def save_chat_history(self, workspace_id: str, collection_name: str, history: List[Dict[str, Any]]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM app_chat_messages WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name)
+                    )
+                    for item in history:
+                        cursor.execute(
+                            """
+                            INSERT INTO app_chat_messages(
+                                workspace_id, collection_name, question, answer,
+                                sources, search_mode, source_query
+                            ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+                            """,
+                            (
+                                workspace_id,
+                                collection_name,
+                                item.get("question", ""),
+                                item.get("answer", ""),
+                                json.dumps(item.get("sources", []), ensure_ascii=False),
+                                item.get("search_mode", ""),
+                                item.get("source_query", ""),
+                            )
+                        )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save chat history to PostgreSQL: {error}") from error
+
+    def load_chat_history(self, workspace_id: str, collection_name: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT question, answer, sources, search_mode, source_query
+                        FROM app_chat_messages
+                        WHERE workspace_id = %s AND collection_name = %s
+                        ORDER BY id
+                        """,
+                        (workspace_id, collection_name)
+                    )
+                    return [
+                        {
+                            "question": row["question"],
+                            "answer": row["answer"],
+                            "sources": row["sources"] or [],
+                            "search_mode": row["search_mode"] or "",
+                            "source_query": row["source_query"] or "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load chat history from PostgreSQL: {error}") from error
+
+    def save_audit_event(
+        self,
+        workspace_id: Optional[str],
+        username: Optional[str],
+        action: str,
+        target: str,
+        details: Dict[str, Any],
+    ) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO app_audit_events(workspace_id, username, action, target, details)
+                    VALUES (%s, %s, %s, %s, %s::jsonb)
+                    """,
+                    (workspace_id, username, action, target, json.dumps(details or {}, ensure_ascii=False))
+                )
+
+    def _get_r2_client(self):
+        if not self.r2_enabled:
+            raise DurableStorageError("R2 storage is not fully configured.")
+        if self._r2_client is None:
+            try:
+                import boto3
+            except ImportError as error:
+                raise DurableStorageError("Install boto3 to use Cloudflare R2 storage.") from error
+            self._r2_client = boto3.client(
+                "s3",
+                endpoint_url=self.r2_endpoint_url,
+                aws_access_key_id=self.r2_access_key_id,
+                aws_secret_access_key=self.r2_secret_access_key,
+                region_name=self.r2_region,
+            )
+        return self._r2_client
+
+    def object_key(self, workspace_id: str, collection_name: str, kind: str, file_name: str) -> str:
+        return "/".join(
+            safe_object_part(value)
+            for value in (workspace_id, collection_name, kind, file_name)
+        )
+
+    def put_bytes(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+        workspace_id: str = "",
+        collection_name: str = "",
+        object_kind: str = "source",
+    ) -> str:
+        client = self._get_r2_client()
+        checksum = hashlib.sha256(data).hexdigest()
+        client.put_object(
+            Bucket=self.r2_bucket_name,
+            Key=object_key,
+            Body=data,
+            ContentType=content_type,
+            Metadata={"sha256": checksum},
+        )
+        if self.postgres_enabled:
+            self.initialize_schema()
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_objects(object_key, workspace_id, collection_name, object_kind, checksum, size_bytes)
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (object_key) DO UPDATE SET checksum = EXCLUDED.checksum, size_bytes = EXCLUDED.size_bytes
+                        """,
+                        (object_key, workspace_id, collection_name, object_kind, checksum, len(data))
+                    )
+        return object_key
+
+    def put_file(
+        self,
+        object_key: str,
+        file_path: str,
+        content_type: str = "application/octet-stream",
+        workspace_id: str = "",
+        collection_name: str = "",
+        object_kind: str = "export",
+    ) -> str:
+        with open(file_path, "rb") as file:
+            return self.put_bytes(
+                object_key,
+                file.read(),
+                content_type=content_type,
+                workspace_id=workspace_id,
+                collection_name=collection_name,
+                object_kind=object_kind,
+            )

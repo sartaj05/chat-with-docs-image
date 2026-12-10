@@ -83,6 +83,8 @@ Exit criteria:
 
 Goal: remove production data from local SQLite, JSON, and FAISS files.
 
+Status: storage adapter foundation implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, PostgreSQL document metadata/vector/chat/audit tables, original-upload and export object storage hooks, and local fallback behavior. The remaining work is the production migration cutover, PostgreSQL-backed authentication, fixed-dimension vector indexing, and a tested migration command for existing local collections.
+
 Code changes:
 
 - Add a PostgreSQL data-access layer with migrations.

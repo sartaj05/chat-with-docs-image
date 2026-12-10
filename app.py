@@ -12,7 +12,7 @@ import sqlite3
 import time
 from pathlib import PurePosixPath
 from datetime import datetime
-from typing import Any, List, Dict, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from source_preview import render_source_preview
 import pandas as pd
 import streamlit as st
@@ -47,6 +47,7 @@ from dashboard_memory_suggestions import (
     generate_suggested_questions,
     render_suggested_questions
 )
+from durable_storage import DurableStorage, DurableStorageError
 
 load_dotenv()
 api_key = os.getenv("GOOGLE_API_KEY")
@@ -91,6 +92,7 @@ DEFAULT_OLLAMA_CHAT_MODEL = "llama3.2"
 DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
+durable_storage = DurableStorage()
 
 
 def read_positive_int_env(name: str, default: int) -> int:
@@ -666,6 +668,17 @@ def audit_event(action: str, username: str = None, target: str = "", details: Di
             (actor, action, target, json.dumps(safe_details, ensure_ascii=False), utc_now_iso())
         )
         connection.commit()
+    try:
+        durable_storage.save_audit_event(
+            workspace_id=sanitize_collection_name(actor) if actor else None,
+            username=actor,
+            action=action,
+            target=target,
+            details=safe_details,
+        )
+    except DurableStorageError:
+        # Local audit logging remains available during a temporary cloud outage.
+        pass
 
 
 def get_audit_events(username: str = None, limit: int = 50) -> List[Dict[str, Any]]:
@@ -984,6 +997,11 @@ def get_workspace_root() -> str:
     return os.path.join(WORKSPACES_DIR, sanitize_collection_name(username))
 
 
+def get_storage_workspace_id() -> str:
+    username = st.session_state.get("authenticated_user")
+    return sanitize_collection_name(username) if username else "anonymous"
+
+
 def get_collections_dir() -> str:
     if st.session_state.get("authenticated_user"):
         return os.path.join(get_workspace_root(), "collections")
@@ -1105,6 +1123,15 @@ def export_selected_collection(collection_name: str):
     output_name = get_backup_file_name(collection_name)
     output_path = os.path.join(get_backups_dir(), output_name)
     zip_folder(collection_path, output_path)
+    if durable_storage.r2_enabled:
+        durable_storage.put_file(
+            durable_storage.object_key(get_storage_workspace_id(), collection_name, "exports", output_name),
+            output_path,
+            content_type="application/zip",
+            workspace_id=get_storage_workspace_id(),
+            collection_name=collection_name,
+            object_kind="export",
+        )
     audit_event("collection_exported", target=collection_name, details={"scope": "selected"})
     return output_path
 
@@ -1118,6 +1145,15 @@ def export_all_collections():
     output_name = get_backup_file_name("all_collections_backup")
     output_path = os.path.join(get_backups_dir(), output_name)
     zip_folder(collections_dir, output_path)
+    if durable_storage.r2_enabled:
+        durable_storage.put_file(
+            durable_storage.object_key(get_storage_workspace_id(), "all", "exports", output_name),
+            output_path,
+            content_type="application/zip",
+            workspace_id=get_storage_workspace_id(),
+            collection_name="*",
+            object_kind="export",
+        )
     audit_event("collection_exported", target="*", details={"scope": "all"})
     return output_path
 
@@ -1218,13 +1254,22 @@ def get_chat_history(collection_name: str):
     if collection_name not in st.session_state.chat_histories:
         history_path = os.path.join(get_collection_path(collection_name), CHAT_HISTORY_JSON)
         history = []
-        if os.path.exists(history_path):
+        if durable_storage.postgres_read_enabled:
             try:
-                with open(history_path, "r", encoding="utf-8") as file:
-                    raw_history = json.load(file)
+                raw_history = durable_storage.load_chat_history(get_storage_workspace_id(), collection_name)
                 for item in raw_history:
                     item["sources"] = deserialize_documents(item.get("sources", []))
                     history.append(item)
+            except DurableStorageError as error:
+                st.warning(f"Durable chat storage unavailable; using local cache: {error}")
+        if os.path.exists(history_path):
+            try:
+                if not history:
+                    with open(history_path, "r", encoding="utf-8") as file:
+                        raw_history = json.load(file)
+                    for item in raw_history:
+                        item["sources"] = deserialize_documents(item.get("sources", []))
+                        history.append(item)
             except (OSError, json.JSONDecodeError):
                 history = []
         st.session_state.chat_histories[collection_name] = history
@@ -1242,6 +1287,14 @@ def persist_chat_history(collection_name: str):
         })
     with open(history_path, "w", encoding="utf-8") as file:
         json.dump(serializable, file, ensure_ascii=False, indent=2)
+    try:
+        durable_storage.save_chat_history(
+            get_storage_workspace_id(),
+            collection_name,
+            serializable,
+        )
+    except DurableStorageError as error:
+        st.warning(f"Durable chat storage unavailable; local history was saved: {error}")
 
 
 def save_chat_message(
@@ -1417,14 +1470,34 @@ def deserialize_documents(raw_documents) -> List[LCDocument]:
     return [LCDocument(page_content=item.get("page_content", ""), metadata=item.get("metadata", {})) for item in raw_documents]
 
 
-def save_documents_json(collection_name: str, documents: List[LCDocument]):
+def save_documents_json(
+    collection_name: str,
+    documents: List[LCDocument],
+    embeddings: Optional[Iterable[Optional[Sequence[float]]]] = None,
+):
     path = get_collection_path(collection_name)
     os.makedirs(path, exist_ok=True)
     with open(get_documents_json_path(collection_name), "w", encoding="utf-8") as file:
         json.dump(serialize_documents(documents), file, ensure_ascii=False, indent=2)
+    try:
+        durable_storage.save_documents(
+            get_storage_workspace_id(),
+            collection_name,
+            serialize_documents(documents),
+            embeddings=embeddings,
+        )
+    except DurableStorageError as error:
+        st.warning(f"Durable document storage unavailable; local documents were saved: {error}")
 
 
 def load_documents_json(collection_name: str) -> List[LCDocument]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            raw_documents = durable_storage.load_documents(get_storage_workspace_id(), collection_name)
+            if raw_documents:
+                return deserialize_documents(raw_documents)
+        except DurableStorageError as error:
+            st.warning(f"Durable document storage unavailable; using local documents: {error}")
     json_path = get_documents_json_path(collection_name)
     if not os.path.exists(json_path):
         return []
@@ -1434,6 +1507,13 @@ def load_documents_json(collection_name: str) -> List[LCDocument]:
 
 
 def load_file_metadata(collection_name: str) -> Dict:
+    if durable_storage.postgres_read_enabled:
+        try:
+            metadata = durable_storage.load_file_metadata(get_storage_workspace_id(), collection_name)
+            if metadata:
+                return metadata
+        except DurableStorageError as error:
+            st.warning(f"Durable metadata storage unavailable; using local metadata: {error}")
     path = get_file_metadata_path(collection_name)
     if not os.path.exists(path):
         return {}
@@ -1449,6 +1529,10 @@ def save_file_metadata(collection_name: str, metadata: Dict):
     os.makedirs(get_collection_path(collection_name), exist_ok=True)
     with open(get_file_metadata_path(collection_name), "w", encoding="utf-8") as file:
         json.dump(metadata, file, ensure_ascii=False, indent=2)
+    try:
+        durable_storage.save_file_metadata(get_storage_workspace_id(), collection_name, metadata)
+    except DurableStorageError as error:
+        st.warning(f"Durable metadata storage unavailable; local metadata was saved: {error}")
 
 
 def get_collection_files(collection_name: str) -> List[Dict]:
@@ -1555,6 +1639,27 @@ def validate_uploaded_files(uploaded_files) -> List[str]:
         if file_size > MAX_UPLOAD_SIZE_BYTES:
             errors.append(f"{uploaded_file.name}: maximum file size is {max_size_mb} MB.")
     return errors
+
+
+def persist_uploaded_source(uploaded_file, collection_name: str) -> Optional[str]:
+    """Persist an original upload to R2 when production object storage is enabled."""
+    if not durable_storage.r2_enabled:
+        return None
+    data = uploaded_file.getvalue()
+    object_key = durable_storage.object_key(
+        get_storage_workspace_id(),
+        collection_name,
+        "sources",
+        uploaded_file.name,
+    )
+    return durable_storage.put_bytes(
+        object_key,
+        data,
+        content_type=getattr(uploaded_file, "type", None) or "application/octet-stream",
+        workspace_id=get_storage_workspace_id(),
+        collection_name=collection_name,
+        object_kind="source",
+    )
 
 
 def start_processing_deadline() -> float:
@@ -1792,7 +1897,13 @@ def create_faiss_vector_store(collection_name: str, documents: List[LCDocument])
         collection_path = get_collection_index_path(collection_name)
         os.makedirs(collection_path, exist_ok=True)
         vector_store = build_faiss_index_at_path(collection_path, documents)
-        save_documents_json(collection_name, documents)
+        embeddings = None
+        if durable_storage.postgres_enabled and documents:
+            try:
+                embeddings = vector_store.index.reconstruct_n(0, len(documents)).tolist()
+            except Exception:
+                embeddings = None
+        save_documents_json(collection_name, documents, embeddings=embeddings)
         return vector_store
     except Exception as e:
         st.error(f"Error creating FAISS vector store: {e}")
@@ -1839,6 +1950,25 @@ def load_faiss_vector_store(collection_name: str):
 
 
 def vector_search_documents(collection_name: str, query: str, k: int = 8) -> List[Tuple[LCDocument, float]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            query_embedding = get_embeddings().embed_query(query)
+            durable_results = durable_storage.vector_search(
+                get_storage_workspace_id(),
+                collection_name,
+                query_embedding,
+                limit=k,
+            )
+            if durable_results:
+                return [
+                (
+                    LCDocument(page_content=item["page_content"], metadata=item["metadata"] or {}),
+                    round(float(score), 4),
+                )
+                for item, score in durable_results
+                ]
+        except DurableStorageError as error:
+            st.warning(f"Durable vector search unavailable; using local FAISS: {error}")
     vector_store = load_faiss_vector_store(collection_name)
     if not vector_store:
         return []
@@ -2885,6 +3015,14 @@ def main():
                 st.rerun()
 
         render_security_controls()
+        storage_status = durable_storage.status()
+        if storage_status["mode"] != "local":
+            st.caption(
+                "Storage: "
+                f"{storage_status['mode']} · "
+                f"PostgreSQL={'ready' if storage_status['postgres_configured'] else 'not configured'} · "
+                f"R2={'ready' if storage_status['r2_configured'] else 'not configured'}"
+            )
 
         streaming_enabled = render_ai_settings()
         active_filters = render_search_filters()
@@ -3089,6 +3227,16 @@ def main():
                     st.error(error)
                 return
 
+            source_object_keys = {}
+            for uploaded_file in selected_uploaded_files:
+                try:
+                    source_key = persist_uploaded_source(uploaded_file, active_collection)
+                    if source_key:
+                        source_object_keys[uploaded_file.name] = source_key
+                except DurableStorageError as error:
+                    st.error(f"Could not store original upload {uploaded_file.name}: {error}")
+                    return
+
             progress_bar = st.progress(0)
             status_area = st.empty()
             processing_deadline = start_processing_deadline()
@@ -3118,6 +3266,10 @@ def main():
                 documents.extend(extract_documents_from_pptx(pptx_files, deadline=processing_deadline))
 
                 if documents:
+                    for document in documents:
+                        source_key = source_object_keys.get(document.metadata.get("file_name"))
+                        if source_key:
+                            document.metadata["source_object_key"] = source_key
                     incoming_names = {doc.metadata.get("file_name") for doc in documents}
                     existing_documents = [
                         doc for doc in load_documents_json(active_collection)

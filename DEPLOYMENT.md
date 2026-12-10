@@ -65,6 +65,20 @@ Streamlit Community Cloud is suitable for testing, but runtime-generated files a
 
 The included [render.yaml](render.yaml) and [Dockerfile](Dockerfile) use `/app/data` as the persistent data directory. Configure `GOOGLE_API_KEY` and Streamlit authentication secrets through the hosting provider's secret management instead of committing them.
 
+For the durable-storage phase, configure these Render environment variables:
+
+```text
+DURABLE_STORAGE_MODE=postgres
+DATABASE_URL=the-Render-PostgreSQL-connection-string
+R2_ENDPOINT_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com
+R2_BUCKET_NAME=chat-with-docs
+R2_ACCESS_KEY_ID=the-R2-access-key
+R2_SECRET_ACCESS_KEY=the-R2-secret-key
+R2_REGION=auto
+```
+
+The application supports `local`, `dual-write`, and `postgres` modes. Use `dual-write` during migration validation; switch to `postgres` only after the PostgreSQL schema initializes successfully and the collection migration has been tested.
+
 ## Deployment smoke test
 
 Run this test with a small sample PDF or image after every deployment:

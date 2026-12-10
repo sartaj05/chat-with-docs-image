@@ -1,0 +1,28 @@
+from durable_storage import DurableStorage, safe_object_part, vector_literal
+
+
+def test_durable_storage_defaults_to_local_mode(monkeypatch):
+    monkeypatch.delenv("DURABLE_STORAGE_MODE", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("R2_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("R2_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("R2_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY", raising=False)
+
+    storage = DurableStorage()
+
+    assert storage.status() == {
+        "mode": "local",
+        "postgres_configured": False,
+        "r2_configured": False,
+    }
+
+
+def test_vector_and_object_key_helpers():
+    storage = DurableStorage()
+
+    assert vector_literal([1, 2.5, 3]) == "[1.0,2.5,3.0]"
+    assert safe_object_part("folder name/report?.pdf") == "folder_name_report_.pdf"
+    assert storage.object_key("alice@example.com", "research notes", "sources", "my file.pdf") == (
+        "alice_example.com/research_notes/sources/my_file.pdf"
+    )

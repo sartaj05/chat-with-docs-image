@@ -8,6 +8,20 @@ services:
     envVars:
       - key: GOOGLE_API_KEY
         sync: false
+      - key: DURABLE_STORAGE_MODE
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: R2_ENDPOINT_URL
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_REGION
+        value: auto
     disk:
       name: chat-with-docs-data
       mountPath: /app/data
