@@ -2,6 +2,8 @@
 
 This guide covers deployment, authentication, secrets, persistence, and launch verification for Chat With Docs Image.
 
+For the complete staged implementation plan, see [ROADMAP.md](ROADMAP.md).
+
 ## Streamlit Community Cloud
 
 The current test deployment uses Streamlit Community Cloud.
