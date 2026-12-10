@@ -99,6 +99,19 @@ The worker retries failed jobs according to RQ_MAX_RETRIES (default 2). The Uplo
 
 Render background workers are long-running queue consumers; the worker and web service should be deployed in the same region as the Key Value instance so they can use its internal connection URL. See the [Render Blueprint reference](https://render.com/docs/blueprint-spec), [background worker guide](https://render.com/docs/background-workers), and [Key Value guide](https://render.com/docs/key-value).
 
+## Monitoring and usage telemetry
+
+Sentry is optional and is enabled when SENTRY_DSN is configured. Configure the same SENTRY_DSN on the web service and background worker, with a different APP_RELEASE value for each service if you want them separated in Sentry.
+
+The application emits structured JSON logs to stdout and records:
+
+- retrieval and document-processing latency
+- Gemini chat and embedding latency
+- Gemini input, output, and total token counts when returned by the provider
+- estimated Gemini cost when GEMINI_INPUT_USD_PER_1M and GEMINI_OUTPUT_USD_PER_1M are configured
+
+Model usage is also written to the app_model_usage PostgreSQL table when durable storage is enabled. Cost values are estimates; set the rates from the provider pricing page and leave them at zero when cost estimation is not configured. Prompts, answers, API keys, and document context are redacted from custom structured logs.
+
 ## Deployment smoke test
 
 Run this test with a small sample PDF or image after every deployment:
@@ -113,11 +126,13 @@ Run this test with a small sample PDF or image after every deployment:
 8. Reboot the app and verify the expected persistence behavior for the selected host.
 9. With the worker stack enabled, upload a larger sample and verify the job remains visible after a browser refresh.
 10. Force a worker failure in a staging environment and verify automatic retry plus the manual retry action.
+11. Configure SENTRY_DSN in staging and confirm one test error appears in the correct Sentry environment.
+12. Confirm structured logs include latency and model-usage events without document text or credentials.
 
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py
 python -m pytest -q
 ```
 

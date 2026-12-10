@@ -2,8 +2,11 @@
 
 import os
 
+from observability import initialize_observability
+
 
 def main() -> None:
+    initialize_observability("worker")
     if not os.getenv("REDIS_URL", "").strip():
         raise SystemExit("REDIS_URL is required to start the document worker.")
     from redis import Redis

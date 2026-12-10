@@ -192,6 +192,25 @@ class DurableStorage:
                         """
                     )
                     cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_model_usage (
+                            id BIGSERIAL PRIMARY KEY,
+                            workspace_id TEXT,
+                            username TEXT,
+                            provider TEXT NOT NULL,
+                            model TEXT NOT NULL,
+                            operation TEXT NOT NULL,
+                            input_tokens INTEGER NOT NULL DEFAULT 0,
+                            output_tokens INTEGER NOT NULL DEFAULT 0,
+                            total_tokens INTEGER NOT NULL DEFAULT 0,
+                            estimated_cost_usd NUMERIC(18, 8) NOT NULL DEFAULT 0,
+                            latency_ms NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                            status TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
                         "ON app_documents(workspace_id, collection_name)"
                     )
@@ -202,6 +221,10 @@ class DurableStorage:
                     cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_answer_feedback_scope_idx "
                         "ON app_answer_feedback(workspace_id, created_at DESC)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS app_model_usage_scope_idx "
+                        "ON app_model_usage(workspace_id, created_at DESC)"
                     )
             self._schema_initialized = True
         except Exception as error:
@@ -577,6 +600,43 @@ class DurableStorage:
                     )
         except Exception as db_error:
             raise DurableStorageError(f"Could not save answer feedback to PostgreSQL: {db_error}") from db_error
+
+    def save_model_usage(
+        self,
+        usage: Dict[str, Any],
+        workspace_id: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_model_usage(
+                            workspace_id, username, provider, model, operation,
+                            input_tokens, output_tokens, total_tokens,
+                            estimated_cost_usd, latency_ms, status
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            workspace_id,
+                            username,
+                            usage.get("provider", ""),
+                            usage.get("model", ""),
+                            usage.get("operation", ""),
+                            int(usage.get("input_tokens", 0)),
+                            int(usage.get("output_tokens", 0)),
+                            int(usage.get("total_tokens", 0)),
+                            float(usage.get("estimated_cost_usd", 0.0)),
+                            float(usage.get("latency_ms", 0.0)),
+                            usage.get("status", "ok"),
+                        )
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save model usage to PostgreSQL: {db_error}") from db_error
 
     def _get_r2_client(self):
         if not self.r2_enabled:

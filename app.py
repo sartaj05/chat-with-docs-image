@@ -49,6 +49,17 @@ from dashboard_memory_suggestions import (
 )
 from durable_storage import DurableStorage, DurableStorageError
 from job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
+from observability import (
+    capture_exception,
+    extract_usage_metadata,
+    get_observability_context,
+    initialize_observability,
+    log_event,
+    observe_operation,
+    record_metric,
+    record_model_usage,
+    set_observability_context,
+)
 from rag_quality import (
     detect_prompt_injection,
     protect_document_content,
@@ -56,6 +67,7 @@ from rag_quality import (
 )
 
 load_dotenv()
+initialize_observability("web")
 api_key = os.getenv("GOOGLE_API_KEY")
 
 try:
@@ -102,6 +114,38 @@ FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Per
 durable_storage = DurableStorage()
 
 
+def record_model_usage_event(
+    provider: str,
+    model: str,
+    operation: str,
+    usage: Optional[Dict[str, int]],
+    latency_ms: float,
+    status: str = "ok",
+) -> Dict[str, Any]:
+    usage_record = record_model_usage(
+        provider=provider,
+        model=model,
+        operation=operation,
+        usage=usage,
+        latency_ms=latency_ms,
+        status=status,
+    )
+    context = get_observability_context()
+    try:
+        durable_storage.save_model_usage(
+            usage_record,
+            workspace_id=context.get("workspace_id"),
+            username=context.get("username"),
+        )
+    except DurableStorageError as error:
+        log_event(
+            "model_usage_persistence_failed",
+            operation=operation,
+            error_type=type(error).__name__,
+        )
+    return usage_record
+
+
 def read_positive_int_env(name: str, default: int) -> int:
     try:
         return max(1, int(os.getenv(name, str(default))))
@@ -143,12 +187,42 @@ class GeminiEmbeddings(Embeddings):
         self._client = genai.Client(api_key=api_key)
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        response = self._client.models.embed_content(model=self.model, contents=texts)
-        return [list(embedding.values) for embedding in response.embeddings]
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            response = self._client.models.embed_content(model=self.model, contents=texts)
+            return [list(embedding.values) for embedding in response.embeddings]
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            record_model_usage_event(
+                "Gemini",
+                self.model,
+                "embedding_documents",
+                extract_usage_metadata(locals().get("response")),
+                (time.perf_counter() - started) * 1000,
+                status=status,
+            )
 
     def embed_query(self, text: str) -> List[float]:
-        response = self._client.models.embed_content(model=self.model, contents=text)
-        return list(response.embeddings[0].values)
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            response = self._client.models.embed_content(model=self.model, contents=text)
+            return list(response.embeddings[0].values)
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            record_model_usage_event(
+                "Gemini",
+                self.model,
+                "embedding_query",
+                extract_usage_metadata(locals().get("response")),
+                (time.perf_counter() - started) * 1000,
+                status=status,
+            )
 
 
 class GeminiChatModel(BaseChatModel):
@@ -178,23 +252,55 @@ class GeminiChatModel(BaseChatModel):
         return "\n\n".join(parts)
 
     def _generate(self, messages: List[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
-        response = self._client.models.generate_content(
-            model=self.model,
-            contents=self._messages_to_prompt(messages),
-            config={"temperature": self.temperature}
-        )
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=response.text or ""))])
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            response = self._client.models.generate_content(
+                model=self.model,
+                contents=self._messages_to_prompt(messages),
+                config={"temperature": self.temperature}
+            )
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=response.text or ""))])
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            record_model_usage_event(
+                "Gemini",
+                self.model,
+                "chat_generate",
+                extract_usage_metadata(locals().get("response")),
+                (time.perf_counter() - started) * 1000,
+                status=status,
+            )
 
     def _stream(self, messages: List[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
-        stream = self._client.models.generate_content_stream(
-            model=self.model,
-            contents=self._messages_to_prompt(messages),
-            config={"temperature": self.temperature}
-        )
-        for response in stream:
-            text = getattr(response, "text", "") or ""
-            if text:
-                yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+        started = time.perf_counter()
+        status = "ok"
+        usage = {}
+        try:
+            stream = self._client.models.generate_content_stream(
+                model=self.model,
+                contents=self._messages_to_prompt(messages),
+                config={"temperature": self.temperature}
+            )
+            for response in stream:
+                usage.update(extract_usage_metadata(response))
+                text = getattr(response, "text", "") or ""
+                if text:
+                    yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            record_model_usage_event(
+                "Gemini",
+                self.model,
+                "chat_stream",
+                usage,
+                (time.perf_counter() - started) * 1000,
+                status=status,
+            )
 
 
 def apply_custom_css():
@@ -2236,15 +2342,34 @@ def search_documents(
     filters: Dict = None,
     use_reranker: bool = False
 ):
-    if search_mode == SEARCH_ALL_COLLECTIONS:
-        return search_all_collections(query=query, k=k, filters=filters, use_reranker=use_reranker)
-    return search_single_collection(
-        collection_name=collection_name,
-        query=query,
-        k=k,
-        filters=filters,
-        use_reranker=use_reranker
-    )
+    started = time.perf_counter()
+    results = []
+    try:
+        if search_mode == SEARCH_ALL_COLLECTIONS:
+            results = search_all_collections(
+                query=query,
+                k=k,
+                filters=filters,
+                use_reranker=use_reranker,
+            )
+        else:
+            results = search_single_collection(
+                collection_name=collection_name,
+                query=query,
+                k=k,
+                filters=filters,
+                use_reranker=use_reranker,
+            )
+        return results
+    finally:
+        record_metric(
+            "retrieval.latency_ms",
+            (time.perf_counter() - started) * 1000,
+            "millisecond",
+            search_mode=search_mode,
+            result_count=len(results),
+            reranker=use_reranker,
+        )
 
 
 def get_total_collection_count():
@@ -2423,6 +2548,7 @@ def summarize_documents(
         )
         return response["output_text"], docs
     except Exception as e:
+        capture_exception(e, operation="summary_generation", collection_name=collection_name)
         st.error(f"Error generating summary: {e}")
         return "", docs
 
@@ -2472,6 +2598,7 @@ def answer_user_question(
         return response["output_text"], docs
 
     except Exception as e:
+        capture_exception(e, operation="answer_generation", collection_name=collection_name)
         st.error(f"Error generating answer: {e}")
         return "", docs
 
@@ -2536,6 +2663,7 @@ Answer:
                 if content:
                     yield str(content)
         except Exception as error:
+            capture_exception(error, operation="answer_stream", collection_name=collection_name)
             yield f"Streaming failed: {error}"
 
     return docs, token_stream()
@@ -3205,6 +3333,10 @@ def main():
     apply_custom_css()
     if not render_auth_gate():
         return
+    set_observability_context(
+        username=st.session_state.get("authenticated_user"),
+        workspace_id=get_storage_workspace_id(),
+    )
     can_edit = has_permission("edit")
     can_delete = has_permission("delete")
     st.markdown(

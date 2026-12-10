@@ -168,6 +168,8 @@ Exit criteria:
 
 Goal: operate the service safely and understand cost, performance, and failures.
 
+Status: Optional Sentry initialization, structured JSON logs, retrieval/worker/AI latency metrics, Gemini token and configurable cost telemetry, and durable model-usage records are implemented. Production alert rules, quotas, health checks, and backup verification remain follow-up work.
+
 Code changes:
 
 - Add Sentry to the web service and background worker.

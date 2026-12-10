@@ -31,6 +31,18 @@ services:
         value: document-processing
       - key: RQ_MAX_RETRIES
         value: "2"
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_ENVIRONMENT
+        value: production
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
+      - key: APP_RELEASE
+        value: render
+      - key: GEMINI_INPUT_USD_PER_1M
+        sync: false
+      - key: GEMINI_OUTPUT_USD_PER_1M
+        sync: false
     disk:
       name: chat-with-docs-data
       mountPath: /app/data
@@ -67,6 +79,18 @@ services:
         value: document-processing
       - key: RQ_MAX_RETRIES
         value: "2"
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_ENVIRONMENT
+        value: production
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
+      - key: APP_RELEASE
+        value: render-worker
+      - key: GEMINI_INPUT_USD_PER_1M
+        sync: false
+      - key: GEMINI_OUTPUT_USD_PER_1M
+        sync: false
   - type: keyvalue
     name: chat-with-docs-queue
     plan: 256mb

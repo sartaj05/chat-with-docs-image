@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 from durable_storage import DurableStorage, DurableStorageError
 from job_queue import update_job_progress
+from observability import observe_operation, set_observability_context
 
 
 class StoredUpload(io.BytesIO):
@@ -63,6 +64,7 @@ def _process_document_job(payload: Dict[str, Any], storage: DurableStorage) -> D
 
     workspace_id = payload["workspace_id"]
     collection_name = payload["collection_name"]
+    set_observability_context(workspace_id=workspace_id)
     provider = payload.get("ai_provider", app.AI_GEMINI)
     embedding_model = payload.get("ollama_embedding_model", app.DEFAULT_OLLAMA_EMBEDDING_MODEL)
     layout_aware = bool(payload.get("layout_aware_ocr", False))
@@ -142,7 +144,12 @@ def process_document_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     """RQ entrypoint that records terminal failures before re-raising them."""
     storage = DurableStorage()
     try:
-        return _process_document_job(payload, storage)
+        with observe_operation(
+            "document_processing",
+            workspace_id=payload.get("workspace_id", ""),
+            collection_name=payload.get("collection_name", ""),
+        ):
+            return _process_document_job(payload, storage)
     except Exception as error:
         _report_progress(
             storage,
