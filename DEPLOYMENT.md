@@ -1,0 +1,93 @@
+# Deployment Guide
+
+This guide covers deployment, authentication, secrets, persistence, and launch verification for Chat With Docs Image.
+
+## Streamlit Community Cloud
+
+The current test deployment uses Streamlit Community Cloud.
+
+### 1. Prepare the repository
+
+Push the repository to GitHub and confirm that the application entrypoint is `app.py`. The dependency file must include:
+
+```text
+streamlit[auth]>=1.66.0
+```
+
+### 2. Configure Google OAuth
+
+Create a Google OAuth web client and add both authorized redirect URIs:
+
+```text
+http://localhost:8501/oauth2callback
+https://YOUR_APP_SUBDOMAIN.streamlit.app/oauth2callback
+```
+
+Replace `YOUR_APP_SUBDOMAIN` with the actual Streamlit app subdomain.
+
+### 3. Configure Streamlit secrets
+
+In the Streamlit app settings, open **Secrets** and paste the following TOML after replacing every placeholder:
+
+```toml
+GOOGLE_API_KEY = "your-google-gemini-api-key"
+
+[auth]
+redirect_uri = "https://YOUR_APP_SUBDOMAIN.streamlit.app/oauth2callback"
+cookie_secret = "a-long-random-secret"
+client_id = "your-google-oauth-client-id"
+client_secret = "your-google-oauth-client-secret"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
+
+The application uses the unnamed `[auth]` provider and calls `st.login()`. Do not add a provider name unless the code and secrets are changed together.
+
+Never commit `.streamlit/secrets.toml`, API keys, OAuth client secrets, or cookie secrets. Use [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) only as a placeholder template.
+
+### 4. Redeploy and verify
+
+Save the secrets, then reboot or redeploy the app. Confirm that:
+
+- The app loads without an Authlib error.
+- **Sign in with configured OIDC** redirects to Google.
+- Returning from Google signs the user into an isolated workspace.
+- **Log out** returns to the sign-in screen.
+
+Streamlit's authentication setup requires the auth extra and the deployed callback URL must be registered with the identity provider. See the [Streamlit Google authentication guide](https://docs.streamlit.io/develop/tutorials/authentication/google).
+
+## Storage and production deployment
+
+The application stores SQLite, JSON, FAISS indexes, backups, and workspaces under `APP_DATA_DIR`.
+
+Streamlit Community Cloud is suitable for testing, but runtime-generated files are not guaranteed to persist across sessions or restarts. Export collections before rebooting while testing. For public production use, move user data to durable database/object storage, or deploy the Docker configuration on a host with persistent storage.
+
+The included [render.yaml](render.yaml) and [Dockerfile](Dockerfile) use `/app/data` as the persistent data directory. Configure `GOOGLE_API_KEY` and Streamlit authentication secrets through the hosting provider's secret management instead of committing them.
+
+## Deployment smoke test
+
+Run this test with a small sample PDF or image after every deployment:
+
+1. Open the deployed URL.
+2. Sign in with OIDC.
+3. Upload and process the sample document.
+4. Generate a summary.
+5. Ask a document question and verify source citations.
+6. Download an export.
+7. Log out and confirm that the sign-in page returns.
+8. Reboot the app and verify the expected persistence behavior for the selected host.
+
+## Local validation before deployment
+
+```bash
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py
+python -m pytest -q
+```
+
+The external Gemini test is opt-in and requires a valid API key:
+
+```powershell
+$env:RUN_EXTERNAL_TESTS = "1"
+python -m pytest -q tests/test_external.py
+```
+
+The Ollama test requires a running local Ollama service and the required models.
