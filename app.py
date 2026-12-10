@@ -48,6 +48,7 @@ from dashboard_memory_suggestions import (
     render_suggested_questions
 )
 from durable_storage import DurableStorage, DurableStorageError
+from job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
 
 load_dotenv()
 api_key = os.getenv("GOOGLE_API_KEY")
@@ -1048,6 +1049,13 @@ def list_collections():
         if os.path.isdir(full_path):
             collections.append(item)
     collections.sort()
+    if durable_storage.postgres_read_enabled:
+        try:
+            collections = sorted(set(collections).union(
+                durable_storage.list_collections(get_storage_workspace_id())
+            ))
+        except DurableStorageError as error:
+            st.warning(f"Durable collection listing unavailable; using local collections: {error}")
     if DEFAULT_COLLECTION not in collections:
         collections.insert(0, DEFAULT_COLLECTION)
     return collections
@@ -1079,11 +1087,15 @@ def get_collection_index_path(collection_name: str):
 
 
 def collection_has_index(collection_name: str):
+    if durable_storage.postgres_read_enabled:
+        return bool(load_documents_json(collection_name))
     path = get_collection_index_path(collection_name)
     return os.path.exists(os.path.join(path, "index.faiss"))
 
 
 def collection_has_documents_json(collection_name: str):
+    if durable_storage.postgres_read_enabled:
+        return bool(load_documents_json(collection_name))
     return os.path.exists(get_documents_json_path(collection_name))
 
 
@@ -1662,6 +1674,68 @@ def persist_uploaded_source(uploaded_file, collection_name: str) -> Optional[str
     )
 
 
+def queue_storage_ready() -> bool:
+    return queue_enabled() and durable_storage.postgres_read_enabled and durable_storage.r2_enabled
+
+
+def render_processing_job_status() -> None:
+    job_id = st.session_state.get("processing_job_id")
+    if not job_id and durable_storage.postgres_read_enabled:
+        try:
+            recent_jobs = durable_storage.list_processing_jobs(get_storage_workspace_id(), limit=1)
+            if recent_jobs:
+                recent_job_id = recent_jobs[0].get("job_id")
+                if recent_job_id != st.session_state.get("dismissed_processing_job_id"):
+                    job_id = recent_job_id
+                    st.session_state.processing_job_id = job_id
+        except DurableStorageError as error:
+            st.warning(f"Durable processing status unavailable: {error}")
+    if not job_id:
+        return
+    status = get_job_status(job_id)
+    if status.get("status") in {"unavailable", "unknown"} and durable_storage.postgres_read_enabled:
+        try:
+            stored_job = durable_storage.load_processing_job(job_id)
+            if stored_job:
+                status = {
+                    "id": stored_job["job_id"],
+                    "status": stored_job["status"],
+                    "meta": {
+                        "progress": stored_job.get("progress", 0),
+                        "message": stored_job.get("message", ""),
+                    },
+                    "error": stored_job.get("error"),
+                }
+        except DurableStorageError as error:
+            st.warning(f"Could not load durable processing status: {error}")
+    job_status = status.get("status", "unknown")
+    meta = status.get("meta", {}) or {}
+    st.markdown("### Background processing")
+    st.caption(f"Job `{job_id}` · {job_status}")
+    if meta.get("message"):
+        st.info(meta["message"])
+    if meta.get("progress") is not None:
+        st.progress(int(meta["progress"]))
+    if job_status == "completed":
+        st.success("Background indexing completed. Refresh the collection view to search the new content.")
+    elif job_status == "failed":
+        st.error("Background indexing failed. Check the worker logs before retrying.")
+        if status.get("error"):
+            st.caption(str(status["error"])[:1000])
+        if st.button("Retry failed job", key="retry_processing_job"):
+            try:
+                st.session_state.processing_job_id = retry_document_processing(job_id)
+                st.success("The failed job was queued again.")
+                st.rerun()
+            except RuntimeError as error:
+                st.error(f"Could not retry job: {error}")
+    if job_status in {"completed", "failed", "cancelled"}:
+        if st.button("Dismiss job status", key="dismiss_processing_job"):
+            st.session_state.processing_job_id = None
+            st.session_state.dismissed_processing_job_id = job_id
+            st.rerun()
+
+
 def start_processing_deadline() -> float:
     return time.monotonic() + PROCESSING_TIMEOUT_SECONDS
 
@@ -1727,15 +1801,19 @@ def layout_aware_ocr(image) -> str:
     return layout_aware_ocr_details(image)[0]
 
 
-def extract_ocr_text(image) -> Tuple[str, bool, float, List[List[str]]]:
-    use_layout = st.session_state.get("layout_aware_ocr", False)
+def extract_ocr_text(image, layout_aware: Optional[bool] = None) -> Tuple[str, bool, float, List[List[str]]]:
+    use_layout = st.session_state.get("layout_aware_ocr", False) if layout_aware is None else layout_aware
     if use_layout:
         text, confidence, table_rows = layout_aware_ocr_details(image)
         return text, True, confidence, table_rows
     return pytesseract.image_to_string(image), False, 0.0, []
 
 
-def extract_documents_from_pdfs(pdf_docs, deadline: float = None) -> List[LCDocument]:
+def extract_documents_from_pdfs(
+    pdf_docs,
+    deadline: float = None,
+    layout_aware: Optional[bool] = None,
+) -> List[LCDocument]:
     documents = []
     for pdf in pdf_docs:
         try:
@@ -1759,7 +1837,7 @@ def extract_documents_from_pdfs(pdf_docs, deadline: float = None) -> List[LCDocu
                 for page_index, image in enumerate(images, start=1):
                     if page_index not in pages_needing_ocr:
                         continue
-                    scanned_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image)
+                    scanned_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image, layout_aware)
                     if scanned_text.strip():
                         documents.extend(split_text_with_metadata(scanned_text, {
                             "file_name": pdf.name,
@@ -1774,13 +1852,17 @@ def extract_documents_from_pdfs(pdf_docs, deadline: float = None) -> List[LCDocu
     return documents
 
 
-def extract_documents_from_images(image_docs, deadline: float = None) -> List[LCDocument]:
+def extract_documents_from_images(
+    image_docs,
+    deadline: float = None,
+    layout_aware: Optional[bool] = None,
+) -> List[LCDocument]:
     documents = []
     for image_file in image_docs:
         try:
             check_processing_deadline(deadline)
             image = Image.open(image_file)
-            image_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image)
+            image_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image, layout_aware)
             if image_text.strip():
                 documents.extend(split_text_with_metadata(image_text, {
                     "file_name": image_file.name,
@@ -3123,6 +3205,7 @@ def main():
                     st.error("Confirmation text did not match.")
 
         st.markdown("## 📂 Upload Center")
+        render_processing_job_status()
         st.markdown(
             '<p class="small-note">Supported: PDF, scanned PDF, JPG, PNG, DOCX, TXT, CSV, XLSX, PPTX.</p>',
             unsafe_allow_html=True
@@ -3226,6 +3309,54 @@ def main():
                 for error in upload_errors:
                     st.error(error)
                 return
+
+            if queue_enabled():
+                if not queue_storage_ready():
+                    st.error(
+                        "Background processing requires REDIS_URL, DATABASE_URL, and complete R2 configuration. "
+                        "Unset REDIS_URL to use synchronous local processing."
+                    )
+                    return
+                try:
+                    queued_files = []
+                    for uploaded_file in selected_uploaded_files:
+                        source_key = persist_uploaded_source(uploaded_file, active_collection)
+                        if not source_key:
+                            raise DurableStorageError(f"Could not stage {uploaded_file.name} in R2.")
+                        queued_files.append({
+                            "name": uploaded_file.name,
+                            "content_type": getattr(uploaded_file, "type", ""),
+                            "size": int(getattr(uploaded_file, "size", 0) or 0),
+                            "object_key": source_key,
+                        })
+                    job_id = enqueue_document_processing({
+                        "workspace_id": get_storage_workspace_id(),
+                        "collection_name": active_collection,
+                        "files": queued_files,
+                        "ai_provider": get_ai_provider(),
+                        "ollama_embedding_model": st.session_state.get(
+                            "ollama_embedding_model", DEFAULT_OLLAMA_EMBEDDING_MODEL
+                        ),
+                        "layout_aware_ocr": st.session_state.get("layout_aware_ocr", False),
+                    })
+                    st.session_state.processing_job_id = job_id
+                    st.session_state.dismissed_processing_job_id = None
+                    try:
+                        durable_storage.save_processing_job(
+                            job_id,
+                            get_storage_workspace_id(),
+                            active_collection,
+                            "queued",
+                            progress=0,
+                            message="Waiting for a document worker.",
+                        )
+                    except DurableStorageError as error:
+                        st.warning(f"Job queued, but durable status could not be saved: {error}")
+                    st.success(f"Queued {len(queued_files)} file(s) for background processing.")
+                    st.rerun()
+                except (DurableStorageError, RuntimeError) as error:
+                    st.error(f"Could not queue document processing: {error}")
+                    return
 
             source_object_keys = {}
             for uploaded_file in selected_uploaded_files:

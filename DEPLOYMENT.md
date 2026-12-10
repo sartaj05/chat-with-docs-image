@@ -79,6 +79,26 @@ R2_REGION=auto
 
 The application supports `local`, `dual-write`, and `postgres` modes. Use `dual-write` during migration validation; switch to `postgres` only after the PostgreSQL schema initializes successfully and the collection migration has been tested.
 
+## Background processing on Render
+
+The repository now includes an RQ worker path for OCR, extraction, embeddings, and indexing. It is enabled only when all three services are configured:
+
+- Render PostgreSQL with pgvector
+- Cloudflare R2
+- Render Key Value (Redis-compatible)
+
+The included render.yaml defines a web service, a chat-with-docs-worker background worker, and a chat-with-docs-queue Key Value instance. The worker starts with:
+
+    python worker.py
+
+If you provision services manually, set the internal Key Value connection URL as REDIS_URL on both the web service and worker. Use the same RQ_QUEUE_NAME value on both services. Set DURABLE_STORAGE_MODE=postgres for both services before enabling queued uploads.
+
+When REDIS_URL is empty, the app keeps the synchronous processing path for local development. When it is set but PostgreSQL or R2 is incomplete, the app blocks the upload and reports the missing production dependency instead of silently losing the job.
+
+The worker retries failed jobs according to RQ_MAX_RETRIES (default 2). The Upload Center shows queued, processing, completed, and failed states and provides a retry action for failed jobs.
+
+Render background workers are long-running queue consumers; the worker and web service should be deployed in the same region as the Key Value instance so they can use its internal connection URL. See the [Render Blueprint reference](https://render.com/docs/blueprint-spec), [background worker guide](https://render.com/docs/background-workers), and [Key Value guide](https://render.com/docs/key-value).
+
 ## Deployment smoke test
 
 Run this test with a small sample PDF or image after every deployment:
@@ -91,11 +111,13 @@ Run this test with a small sample PDF or image after every deployment:
 6. Download an export.
 7. Log out and confirm that the sign-in page returns.
 8. Reboot the app and verify the expected persistence behavior for the selected host.
+9. With the worker stack enabled, upload a larger sample and verify the job remains visible after a browser refresh.
+10. Force a worker failure in a staging environment and verify automatic retry plus the manual retry action.
 
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py
 python -m pytest -q
 ```
 

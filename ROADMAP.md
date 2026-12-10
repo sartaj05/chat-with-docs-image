@@ -35,7 +35,7 @@ Current limitations:
 
 - Users and chat history are stored in local SQLite and JSON files.
 - Collections and FAISS indexes are stored on the local filesystem.
-- File processing runs inside the Streamlit request cycle.
+- File processing uses the Streamlit request cycle by default; the RQ path is available when production queue, database, and object storage are configured.
 - There is no role model, password recovery, rate limiting, audit trail, or MFA.
 - External Gemini and Ollama tests are opt-in.
 
@@ -121,6 +121,8 @@ Exit criteria:
 ## Phase 3: background document processing
 
 Goal: move expensive OCR, extraction, embedding, and indexing out of Streamlit requests.
+
+Status: RQ queue integration, Render worker entrypoint, R2-backed staging, job progress, automatic retry configuration, and manual retry UI are implemented. Production validation still requires provisioning Render Key Value, running the worker against the deployed PostgreSQL/R2 services, and testing failure/retry behavior with representative documents.
 
 Code changes:
 

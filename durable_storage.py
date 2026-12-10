@@ -158,8 +158,27 @@ class DurableStorage:
                         """
                     )
                     cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS app_processing_jobs (
+                            job_id TEXT PRIMARY KEY,
+                            workspace_id TEXT NOT NULL,
+                            collection_name TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            progress INTEGER NOT NULL DEFAULT 0,
+                            message TEXT NOT NULL DEFAULT '',
+                            error TEXT,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cursor.execute(
                         "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
                         "ON app_documents(workspace_id, collection_name)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS app_processing_jobs_scope_idx "
+                        "ON app_processing_jobs(workspace_id, updated_at DESC)"
                     )
             self._schema_initialized = True
         except Exception as error:
@@ -235,6 +254,26 @@ class DurableStorage:
                     return [dict(row) for row in cursor.fetchall()]
         except Exception as error:
             raise DurableStorageError(f"Could not load documents from PostgreSQL: {error}") from error
+
+    def list_collections(self, workspace_id: str) -> List[str]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT DISTINCT collection_name
+                        FROM app_documents
+                        WHERE workspace_id = %s
+                        ORDER BY collection_name
+                        """,
+                        (workspace_id,)
+                    )
+                    return [row["collection_name"] for row in cursor.fetchall()]
+        except Exception as error:
+            raise DurableStorageError(f"Could not list collections from PostgreSQL: {error}") from error
 
     def vector_search(
         self,
@@ -390,6 +429,93 @@ class DurableStorage:
                     (workspace_id, username, action, target, json.dumps(details or {}, ensure_ascii=False))
                 )
 
+    def save_processing_job(
+        self,
+        job_id: str,
+        workspace_id: str,
+        collection_name: str,
+        status: str,
+        progress: int = 0,
+        message: str = "",
+        error: str = "",
+    ) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_processing_jobs(
+                            job_id, workspace_id, collection_name, status,
+                            progress, message, error
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (job_id) DO UPDATE SET
+                            status = EXCLUDED.status,
+                            progress = EXCLUDED.progress,
+                            message = EXCLUDED.message,
+                            error = EXCLUDED.error,
+                            updated_at = NOW()
+                        WHERE app_processing_jobs.status NOT IN ('completed', 'failed')
+                           OR EXCLUDED.status <> 'queued'
+                        """,
+                        (
+                            job_id,
+                            workspace_id,
+                            collection_name,
+                            status,
+                            max(0, min(100, int(progress))),
+                            message or "",
+                            error or None,
+                        )
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save processing job to PostgreSQL: {db_error}") from db_error
+
+    def load_processing_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return None
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT job_id, workspace_id, collection_name, status,
+                               progress, message, error, created_at, updated_at
+                        FROM app_processing_jobs
+                        WHERE job_id = %s
+                        """,
+                        (job_id,)
+                    )
+                    row = cursor.fetchone()
+                    return dict(row) if row else None
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not load processing job from PostgreSQL: {db_error}") from db_error
+
+    def list_processing_jobs(self, workspace_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT job_id, workspace_id, collection_name, status,
+                               progress, message, error, created_at, updated_at
+                        FROM app_processing_jobs
+                        WHERE workspace_id = %s
+                        ORDER BY updated_at DESC
+                        LIMIT %s
+                        """,
+                        (workspace_id, max(1, min(50, int(limit))))
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not list processing jobs from PostgreSQL: {db_error}") from db_error
+
     def _get_r2_client(self):
         if not self.r2_enabled:
             raise DurableStorageError("R2 storage is not fully configured.")
@@ -463,3 +589,8 @@ class DurableStorage:
                 collection_name=collection_name,
                 object_kind=object_kind,
             )
+
+    def get_bytes(self, object_key: str) -> bytes:
+        client = self._get_r2_client()
+        response = client.get_object(Bucket=self.r2_bucket_name, Key=object_key)
+        return response["Body"].read()

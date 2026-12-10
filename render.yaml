@@ -22,7 +22,51 @@ services:
         sync: false
       - key: R2_REGION
         value: auto
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: chat-with-docs-queue
+          property: connectionString
+      - key: RQ_QUEUE_NAME
+        value: document-processing
+      - key: RQ_MAX_RETRIES
+        value: "2"
     disk:
       name: chat-with-docs-data
       mountPath: /app/data
       sizeGB: 1
+  - type: worker
+    name: chat-with-docs-worker
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python worker.py
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: DURABLE_STORAGE_MODE
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: R2_ENDPOINT_URL
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_REGION
+        value: auto
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: chat-with-docs-queue
+          property: connectionString
+      - key: RQ_QUEUE_NAME
+        value: document-processing
+      - key: RQ_MAX_RETRIES
+        value: "2"
+  - type: keyvalue
+    name: chat-with-docs-queue
+    plan: 256mb
