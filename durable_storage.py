@@ -14,6 +14,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
@@ -21,14 +22,45 @@ class DurableStorageError(RuntimeError):
     """Raised when a configured production storage operation fails."""
 
 
+DEFAULT_VECTOR_DIMENSIONS = 3072
+MAX_VECTOR_DIMENSIONS = 20000
+
+
+def read_vector_dimensions(value: Optional[str] = None) -> int:
+    """Return the configured pgvector dimension, rejecting unsafe values."""
+    raw_value = (
+        value
+        if value is not None
+        else os.getenv("VECTOR_DIMENSIONS", str(DEFAULT_VECTOR_DIMENSIONS))
+    )
+    try:
+        dimensions = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise DurableStorageError("VECTOR_DIMENSIONS must be a positive integer.") from error
+    if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
+        raise DurableStorageError(
+            f"VECTOR_DIMENSIONS must be between 1 and {MAX_VECTOR_DIMENSIONS}."
+        )
+    return dimensions
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def vector_literal(values: Optional[Sequence[float]]) -> Optional[str]:
+def vector_literal(
+    values: Optional[Sequence[float]],
+    expected_dimensions: Optional[int] = None,
+) -> Optional[str]:
     if values is None:
         return None
-    return "[" + ",".join(str(float(value)) for value in values) + "]"
+    numeric_values = [float(value) for value in values]
+    if expected_dimensions is not None and len(numeric_values) != expected_dimensions:
+        raise DurableStorageError(
+            "Embedding dimension mismatch: "
+            f"received {len(numeric_values)}, expected {expected_dimensions}."
+        )
+    return "[" + ",".join(str(value) for value in numeric_values) + "]"
 
 
 def safe_object_part(value: str) -> str:
@@ -44,6 +76,7 @@ class DurableStorage:
         self.r2_access_key_id = os.getenv("R2_ACCESS_KEY_ID", "").strip()
         self.r2_secret_access_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
         self.r2_region = os.getenv("R2_REGION", "auto").strip() or "auto"
+        self.vector_dimensions = read_vector_dimensions()
         self._schema_initialized = False
         self._r2_client = None
 
@@ -84,190 +117,54 @@ class DurableStorage:
     def initialize_schema(self) -> None:
         if not self.postgres_enabled or self._schema_initialized:
             return
+        self.apply_migrations()
+        self._schema_initialized = True
+
+    def migration_files(self) -> List[Path]:
+        """Return ordered SQL migrations shipped with the application."""
+        migration_dir = Path(__file__).resolve().parent / "migrations"
+        return sorted(migration_dir.glob("*.sql"))
+
+    def apply_migrations(self) -> List[str]:
+        """Apply pending SQL migrations in one transaction."""
+        if not self.postgres_enabled:
+            return []
+        migration_files = self.migration_files()
+        if not migration_files:
+            raise DurableStorageError("No PostgreSQL migration files were found.")
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
-                    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    # Prevent two web/worker processes from applying the same
+                    # migration concurrently during a rolling deployment.
+                    cursor.execute("SELECT pg_advisory_xact_lock(1749382057)")
                     cursor.execute(
                         """
-                        CREATE TABLE IF NOT EXISTS app_documents (
-                            id BIGSERIAL PRIMARY KEY,
-                            workspace_id TEXT NOT NULL,
-                            collection_name TEXT NOT NULL,
-                            file_name TEXT NOT NULL,
-                            chunk_number INTEGER NOT NULL,
-                            page_content TEXT NOT NULL,
-                            metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            embedding vector,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            UNIQUE(workspace_id, collection_name, file_name, chunk_number)
+                        CREATE TABLE IF NOT EXISTS schema_migrations (
+                            version TEXT PRIMARY KEY,
+                            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         )
                         """
                     )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_file_metadata (
-                            workspace_id TEXT NOT NULL,
-                            collection_name TEXT NOT NULL,
-                            file_name TEXT NOT NULL,
-                            metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            PRIMARY KEY(workspace_id, collection_name, file_name)
+                    cursor.execute("SELECT version FROM schema_migrations ORDER BY version")
+                    applied = {row["version"] for row in cursor.fetchall()}
+                    newly_applied: List[str] = []
+                    for migration_file in migration_files:
+                        version = migration_file.stem
+                        if version in applied:
+                            continue
+                        migration_sql = migration_file.read_text(encoding="utf-8").replace(
+                            "{{VECTOR_DIMENSIONS}}", str(self.vector_dimensions)
                         )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_chat_messages (
-                            id BIGSERIAL PRIMARY KEY,
-                            workspace_id TEXT NOT NULL,
-                            collection_name TEXT NOT NULL,
-                            question TEXT NOT NULL,
-                            answer TEXT NOT NULL,
-                            sources JSONB NOT NULL DEFAULT '[]'::jsonb,
-                            search_mode TEXT,
-                            source_query TEXT,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        cursor.execute(migration_sql)
+                        cursor.execute(
+                            "INSERT INTO schema_migrations(version) VALUES (%s)",
+                            (version,),
                         )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_audit_events (
-                            id BIGSERIAL PRIMARY KEY,
-                            workspace_id TEXT,
-                            username TEXT,
-                            action TEXT NOT NULL,
-                            target TEXT,
-                            details JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_objects (
-                            object_key TEXT PRIMARY KEY,
-                            workspace_id TEXT NOT NULL,
-                            collection_name TEXT,
-                            object_kind TEXT NOT NULL,
-                            checksum TEXT,
-                            size_bytes BIGINT,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_processing_jobs (
-                            job_id TEXT PRIMARY KEY,
-                            workspace_id TEXT NOT NULL,
-                            collection_name TEXT NOT NULL,
-                            status TEXT NOT NULL,
-                            progress INTEGER NOT NULL DEFAULT 0,
-                            message TEXT NOT NULL DEFAULT '',
-                            error TEXT,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_answer_feedback (
-                            feedback_id TEXT PRIMARY KEY,
-                            response_id TEXT NOT NULL,
-                            workspace_id TEXT NOT NULL,
-                            username TEXT,
-                            collection_name TEXT NOT NULL,
-                            question TEXT NOT NULL,
-                            answer TEXT NOT NULL,
-                            rating TEXT NOT NULL,
-                            citation_validation JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            model TEXT,
-                            search_mode TEXT,
-                            retrieval_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_model_usage (
-                            id BIGSERIAL PRIMARY KEY,
-                            workspace_id TEXT,
-                            username TEXT,
-                            provider TEXT NOT NULL,
-                            model TEXT NOT NULL,
-                            operation TEXT NOT NULL,
-                            input_tokens INTEGER NOT NULL DEFAULT 0,
-                            output_tokens INTEGER NOT NULL DEFAULT 0,
-                            total_tokens INTEGER NOT NULL DEFAULT 0,
-                            estimated_cost_usd NUMERIC(18, 8) NOT NULL DEFAULT 0,
-                            latency_ms NUMERIC(12, 2) NOT NULL DEFAULT 0,
-                            status TEXT NOT NULL,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_identities (
-                            user_id TEXT PRIMARY KEY,
-                            auth_subject TEXT UNIQUE NOT NULL,
-                            email TEXT,
-                            display_name TEXT,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_workspaces (
-                            workspace_id TEXT PRIMARY KEY,
-                            name TEXT NOT NULL,
-                            owner_user_id TEXT NOT NULL,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS app_workspace_memberships (
-                            workspace_id TEXT NOT NULL,
-                            user_id TEXT NOT NULL,
-                            role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'editor', 'viewer')),
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                            PRIMARY KEY(workspace_id, user_id)
-                        )
-                        """
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS app_documents_scope_idx "
-                        "ON app_documents(workspace_id, collection_name)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS app_processing_jobs_scope_idx "
-                        "ON app_processing_jobs(workspace_id, updated_at DESC)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS app_answer_feedback_scope_idx "
-                        "ON app_answer_feedback(workspace_id, created_at DESC)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS app_model_usage_scope_idx "
-                        "ON app_model_usage(workspace_id, created_at DESC)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS app_workspace_memberships_user_idx "
-                        "ON app_workspace_memberships(user_id, workspace_id)"
-                    )
-            self._schema_initialized = True
+                        newly_applied.append(version)
+            return newly_applied
         except Exception as error:
-            raise DurableStorageError(f"PostgreSQL schema initialization failed: {error}") from error
+            raise DurableStorageError(f"PostgreSQL migration failed: {error}") from error
 
     def _workspace_scope(self, workspace_id: str, collection_name: str) -> Tuple[str, str]:
         if not workspace_id or not collection_name:
@@ -287,6 +184,10 @@ class DurableStorage:
         workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
         embedding_values = list(embeddings) if embeddings is not None else []
         rows = list(documents)
+        validated_embeddings = [
+            vector_literal(embedding, expected_dimensions=self.vector_dimensions)
+            for embedding in embedding_values
+        ]
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
@@ -298,7 +199,7 @@ class DurableStorage:
                         metadata = document.get("metadata", {}) or {}
                         file_name = str(metadata.get("file_name", "Unknown"))
                         chunk_number = int(metadata.get("chunk", index + 1) or index + 1)
-                        embedding = vector_literal(embedding_values[index]) if index < len(embedding_values) else None
+                        embedding = validated_embeddings[index] if index < len(validated_embeddings) else None
                         cursor.execute(
                             """
                             INSERT INTO app_documents(
@@ -371,7 +272,7 @@ class DurableStorage:
             return []
         self.initialize_schema()
         workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
-        query_vector = vector_literal(query_embedding)
+        query_vector = vector_literal(query_embedding, expected_dimensions=self.vector_dimensions)
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:

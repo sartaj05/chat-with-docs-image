@@ -80,6 +80,7 @@ For the durable-storage phase, configure these Render environment variables:
 ```text
 DURABLE_STORAGE_MODE=postgres
 DATABASE_URL=the-Render-PostgreSQL-connection-string
+VECTOR_DIMENSIONS=3072
 R2_ENDPOINT_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com
 R2_BUCKET_NAME=chat-with-docs
 R2_ACCESS_KEY_ID=the-R2-access-key
@@ -87,7 +88,21 @@ R2_SECRET_ACCESS_KEY=the-R2-secret-key
 R2_REGION=auto
 ```
 
-The application supports `local`, `dual-write`, and `postgres` modes. Use `dual-write` during migration validation; switch to `postgres` only after the PostgreSQL schema initializes successfully and the collection migration has been tested.
+The application supports `local`, `dual-write`, and `postgres` modes. `VECTOR_DIMENSIONS` is a database-wide contract: keep it equal to the output dimension of the configured embedding model. The default `3072` matches Gemini's full-size embedding output. Use a different value only when every stored vector is generated with that same dimension.
+
+### Database migrations
+
+PostgreSQL schema changes are versioned under [migrations](migrations). Render runs the migration command before starting the web service through `render.yaml`:
+
+    python migrate.py
+
+To run it manually against a staging or production database:
+
+    DURABLE_STORAGE_MODE=postgres DATABASE_URL=... VECTOR_DIMENSIONS=3072 python migrate.py
+
+Migration `002_fixed_vector_dimensions.sql` checks existing vectors before changing the column and creating the HNSW cosine index. If it reports a dimension mismatch, stop the deploy and re-embed that collection with the selected model; do not bypass the check or mix embedding models in one vector index.
+
+Use `dual-write` during migration validation; switch to `postgres` only after the PostgreSQL migrations and collection migration have been tested.
 
 ## Background processing on Render
 
@@ -143,7 +158,7 @@ Run this test with a small sample PDF or image after every deployment:
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py migrate.py
 python -m pytest -q
 ```
 

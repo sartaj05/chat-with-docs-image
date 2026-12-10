@@ -4,6 +4,7 @@ services:
     runtime: docker
     plan: starter
     dockerfilePath: ./Dockerfile
+    preDeployCommand: python migrate.py
     healthCheckPath: /_stcore/health
     envVars:
       - key: GOOGLE_API_KEY
@@ -12,6 +13,8 @@ services:
         value: postgres
       - key: DATABASE_URL
         sync: false
+      - key: VECTOR_DIMENSIONS
+        value: "3072"
       - key: R2_ENDPOINT_URL
         sync: false
       - key: R2_BUCKET_NAME
@@ -60,6 +63,8 @@ services:
         value: postgres
       - key: DATABASE_URL
         sync: false
+      - key: VECTOR_DIMENSIONS
+        value: "3072"
       - key: R2_ENDPOINT_URL
         sync: false
       - key: R2_BUCKET_NAME

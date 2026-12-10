@@ -85,13 +85,14 @@ Exit criteria:
 
 Goal: remove production data from local SQLite, JSON, and FAISS files.
 
-Status: storage adapter foundation implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, PostgreSQL document metadata/vector/chat/audit tables, original-upload and export object storage hooks, and local fallback behavior. The remaining work is the production migration cutover, PostgreSQL-backed authentication, fixed-dimension vector indexing, and a tested migration command for existing local collections.
+Status: storage adapter and migration phase implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, ordered SQL migrations, a fixed-dimension `pgvector` column and HNSW cosine index, PostgreSQL document metadata/vector/chat/audit tables, original-upload and export object storage hooks, and local fallback behavior. The remaining work is the production migration cutover, local-collection import tooling, retention/deletion policies, orphan-object cleanup, and backup/restore testing.
 
 Code changes:
 
-- Add a PostgreSQL data-access layer with migrations.
+- Add a PostgreSQL data-access layer with versioned migrations and a deployment migration command.
 - Store users, workspaces, memberships, collections, documents, chat history, jobs, feedback, and audit events in PostgreSQL.
 - Enable `pgvector` and store document chunk embeddings in PostgreSQL.
+- Pin `VECTOR_DIMENSIONS` across the database column, Gemini embedding requests, and vector-search validation.
 - Add Cloudflare R2 storage for source files, generated exports, and optional rendered previews.
 - Store object keys and checksums in PostgreSQL; do not store large binary files in the database.
 - Add retention, deletion, and orphan-object cleanup jobs.

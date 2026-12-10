@@ -47,7 +47,7 @@ from dashboard_memory_suggestions import (
     generate_suggested_questions,
     render_suggested_questions
 )
-from durable_storage import DurableStorage, DurableStorageError
+from durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
 from job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
 from observability import (
     capture_exception,
@@ -160,6 +160,7 @@ MAX_IMPORT_ZIP_UNCOMPRESSED_BYTES = (
 )
 MAX_PDF_PAGES = read_positive_int_env("MAX_PDF_PAGES", 200)
 PROCESSING_TIMEOUT_SECONDS = read_positive_int_env("PROCESSING_TIMEOUT_SECONDS", 180)
+VECTOR_DIMENSIONS = read_vector_dimensions()
 SESSION_TTL_SECONDS = read_positive_int_env("SESSION_TTL_SECONDS", 8 * 60 * 60)
 LOGIN_MAX_ATTEMPTS = read_positive_int_env("LOGIN_MAX_ATTEMPTS", 5)
 LOGIN_LOCKOUT_SECONDS = read_positive_int_env("LOGIN_LOCKOUT_SECONDS", 15 * 60)
@@ -190,7 +191,11 @@ class GeminiEmbeddings(Embeddings):
         started = time.perf_counter()
         status = "ok"
         try:
-            response = self._client.models.embed_content(model=self.model, contents=texts)
+            response = self._client.models.embed_content(
+                model=self.model,
+                contents=texts,
+                config={"output_dimensionality": VECTOR_DIMENSIONS},
+            )
             return [list(embedding.values) for embedding in response.embeddings]
         except Exception:
             status = "error"
@@ -209,7 +214,11 @@ class GeminiEmbeddings(Embeddings):
         started = time.perf_counter()
         status = "ok"
         try:
-            response = self._client.models.embed_content(model=self.model, contents=text)
+            response = self._client.models.embed_content(
+                model=self.model,
+                contents=text,
+                config={"output_dimensionality": VECTOR_DIMENSIONS},
+            )
             return list(response.embeddings[0].values)
         except Exception:
             status = "error"
