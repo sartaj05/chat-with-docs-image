@@ -65,6 +65,7 @@ from rag_quality import (
     protect_document_content,
     validate_citations,
 )
+from production_controls import QuotaConfig, QuotaExceeded, format_quota_usage
 
 load_dotenv()
 initialize_observability("web")
@@ -137,13 +138,19 @@ def record_model_usage_event(
             workspace_id=context.get("workspace_id"),
             username=context.get("username"),
         )
-    except DurableStorageError as error:
+    except (DurableStorageError, QuotaExceeded) as error:
         log_event(
             "model_usage_persistence_failed",
             operation=operation,
             error_type=type(error).__name__,
         )
     return usage_record
+
+
+def enforce_model_usage_budget() -> None:
+    workspace_id = get_observability_context().get("workspace_id")
+    if workspace_id:
+        durable_storage.enforce_model_usage_budget(workspace_id)
 
 
 def read_positive_int_env(name: str, default: int) -> int:
@@ -188,6 +195,7 @@ class GeminiEmbeddings(Embeddings):
         self._client = genai.Client(api_key=api_key)
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        enforce_model_usage_budget()
         started = time.perf_counter()
         status = "ok"
         try:
@@ -211,6 +219,7 @@ class GeminiEmbeddings(Embeddings):
             )
 
     def embed_query(self, text: str) -> List[float]:
+        enforce_model_usage_budget()
         started = time.perf_counter()
         status = "ok"
         try:
@@ -261,6 +270,7 @@ class GeminiChatModel(BaseChatModel):
         return "\n\n".join(parts)
 
     def _generate(self, messages: List[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
+        enforce_model_usage_budget()
         started = time.perf_counter()
         status = "ok"
         try:
@@ -284,6 +294,7 @@ class GeminiChatModel(BaseChatModel):
             )
 
     def _stream(self, messages: List[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
+        enforce_model_usage_budget()
         started = time.perf_counter()
         status = "ok"
         usage = {}
@@ -944,6 +955,16 @@ def has_permission(permission: str, username: str = None) -> bool:
     return permission in ROLE_PERMISSIONS.get(get_user_role(username), {"view"})
 
 
+def render_quota_status() -> None:
+    if not durable_storage.postgres_read_enabled or not st.session_state.get("active_workspace_id"):
+        return
+    try:
+        usage = durable_storage.get_workspace_usage(get_storage_workspace_id())
+        st.caption(f"Quota: {format_quota_usage(usage, QuotaConfig.from_env())}")
+    except DurableStorageError as error:
+        st.caption(f"Quota status unavailable: {error}")
+
+
 def set_user_role(username: str, role: str, actor: str = None) -> Tuple[bool, str]:
     if role not in ROLE_PERMISSIONS:
         return False, "Unknown role."
@@ -1434,6 +1455,8 @@ def delete_collection(collection_name: str):
         shutil.rmtree(path)
     if collection_name in st.session_state.chat_histories:
         del st.session_state.chat_histories[collection_name]
+    if durable_storage.postgres_enabled:
+        durable_storage.delete_collection(get_storage_workspace_id(), collection_name)
     audit_event("collection_deleted", target=collection_name)
     return True
 
@@ -1973,6 +1996,8 @@ def delete_collection_file(collection_name: str, file_name: str) -> bool:
     remaining = [doc for doc in documents if doc.metadata.get("file_name") != file_name]
     if len(remaining) == len(documents):
         return False
+    if durable_storage.postgres_enabled:
+        durable_storage.delete_file_objects(get_storage_workspace_id(), collection_name, file_name)
     save_documents_json(collection_name, remaining)
     registry = load_file_metadata(collection_name)
     registry.pop(file_name, None)
@@ -3389,10 +3414,13 @@ def render_file_manager(collection_name: str):
             if st.session_state.get(f"confirm_delete_{collection_name}_{file_name}"):
                 st.warning(f"Delete all indexed chunks for {file_name}?")
                 if st.button("Confirm delete", key=f"file_confirm_delete_{collection_name}_{index}_{file_name}", disabled=not has_permission("delete")):
-                    if delete_collection_file(collection_name, file_name):
-                        st.success("File deleted and collection reindexed.")
-                        st.rerun()
-                    st.error("File could not be deleted.")
+                    try:
+                        if delete_collection_file(collection_name, file_name):
+                            st.success("File deleted and collection reindexed.")
+                            st.rerun()
+                        st.error("File could not be deleted.")
+                    except DurableStorageError as error:
+                        st.error(f"File deletion failed: {error}")
             if rename_to.strip() != file_name:
                 if st.button("Apply rename", key=f"file_apply_rename_{collection_name}_{index}_{file_name}", disabled=not has_permission("edit")):
                     if rename_collection_file(collection_name, file_name, rename_to):
@@ -3632,6 +3660,7 @@ def main():
                 f"PostgreSQL={'ready' if storage_status['postgres_configured'] else 'not configured'} · "
                 f"R2={'ready' if storage_status['r2_configured'] else 'not configured'}"
             )
+        render_quota_status()
 
         streaming_enabled = render_ai_settings()
         active_filters = render_search_filters()
@@ -3786,12 +3815,15 @@ def main():
 
         if active_collection != DEFAULT_COLLECTION:
             if st.button("🗑️ Delete Selected Collection", use_container_width=True, disabled=not can_delete):
-                deleted = delete_collection(active_collection)
-                if deleted:
-                    st.session_state.active_collection = DEFAULT_COLLECTION
-                    st.success("Collection deleted.")
-                else:
-                    st.warning("Default collection cannot be deleted.")
+                try:
+                    deleted = delete_collection(active_collection)
+                    if deleted:
+                        st.session_state.active_collection = DEFAULT_COLLECTION
+                        st.success("Collection deleted.")
+                    else:
+                        st.warning("Default collection cannot be deleted.")
+                except DurableStorageError as error:
+                    st.error(f"Collection deletion failed: {error}")
 
         if st.button("💬 Clear Collection Chat", use_container_width=True, disabled=not can_edit):
             clear_chat_history(active_collection)
@@ -3836,6 +3868,20 @@ def main():
                 for error in upload_errors:
                     st.error(error)
                 return
+
+            if durable_storage.postgres_read_enabled:
+                try:
+                    durable_storage.enforce_upload_quota(
+                        get_storage_workspace_id(),
+                        incoming_bytes=sum(
+                            int(getattr(file, "size", 0) or 0)
+                            for file in selected_uploaded_files
+                        ),
+                        incoming_jobs=1 if queue_enabled() else 0,
+                    )
+                except QuotaExceeded as error:
+                    st.error(str(error))
+                    return
 
             if queue_enabled():
                 if not queue_storage_ready():
@@ -3934,6 +3980,16 @@ def main():
                         if doc.metadata.get("file_name") not in incoming_names
                     ]
                     documents = existing_documents + documents
+                    if durable_storage.postgres_read_enabled:
+                        try:
+                            durable_storage.enforce_collection_quota(
+                                get_storage_workspace_id(),
+                                active_collection,
+                                serialize_documents(documents),
+                            )
+                        except QuotaExceeded as error:
+                            status_area.error(str(error))
+                            return
                     status_area.info("Step 3/5: Saving chunks for keyword search...")
                     progress_bar.progress(58)
                     save_documents_json(active_collection, documents)

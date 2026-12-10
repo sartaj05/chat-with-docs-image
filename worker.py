@@ -2,13 +2,20 @@
 
 import os
 
+from healthcheck import run_health_checks
 from observability import initialize_observability
 
 
 def main() -> None:
     initialize_observability("worker")
-    if not os.getenv("REDIS_URL", "").strip():
-        raise SystemExit("REDIS_URL is required to start the document worker.")
+    health = run_health_checks(require_queue=True)
+    if not health["ready"]:
+        failed = [
+            f"{name}: {result['message']}"
+            for name, result in health["checks"].items()
+            if result["required"] and result["status"] != "ok"
+        ]
+        raise SystemExit("Worker readiness check failed: " + "; ".join(failed))
     from redis import Redis
     from rq import Queue, Worker
 

@@ -137,6 +137,30 @@ The application emits structured JSON logs to stdout and records:
 
 Model usage is also written to the app_model_usage PostgreSQL table when durable storage is enabled. Cost values are estimates; set the rates from the provider pricing page and leave them at zero when cost estimation is not configured. Prompts, answers, API keys, and document context are redacted from custom structured logs.
 
+## Readiness checks, quotas, and lifecycle cleanup
+
+`/_stcore/health` confirms that the Streamlit process is running. The repository also includes a dependency readiness command for launch checks:
+
+    python healthcheck.py
+
+In PostgreSQL mode it verifies PostgreSQL/pgvector, R2, Redis, and—when `REQUIRE_GEMINI=true`—the Gemini key configuration. The background worker runs the same checks before consuming jobs and exits with the failed dependency names if it is not ready.
+
+Workspace quotas are enforced for durable uploads, indexed chunks, extracted pages, active jobs, and recorded monthly Gemini cost. New Gemini calls are blocked once the recorded monthly budget is exhausted. Configure these variables on the web service and worker; set an individual limit to `0` to disable it:
+
+```text
+QUOTA_STORAGE_MB=1024
+QUOTA_DOCUMENT_CHUNKS=100000
+QUOTA_PAGES=10000
+QUOTA_ACTIVE_JOBS=10
+QUOTA_GEMINI_USD_MONTH=25
+```
+
+Collection deletion removes PostgreSQL rows and tracked R2 source/export objects. Retention cleanup removes expired exports, terminal job records, old model-usage records, and old untracked R2 objects. Preview the next cleanup with:
+
+    python lifecycle_cleanup.py --dry-run
+
+Run the real cleanup daily using the included Render cron service or an equivalent scheduler. Configure retention with `RETENTION_EXPORT_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_USAGE_DAYS`, and `RETENTION_ORPHAN_DAYS`. Keep database and R2 backups enabled separately and test a restore before opening the service publicly.
+
 ## Deployment smoke test
 
 Run this test with a small sample PDF or image after every deployment:

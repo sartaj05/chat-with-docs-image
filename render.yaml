@@ -25,6 +25,22 @@ services:
         sync: false
       - key: R2_REGION
         value: auto
+      - key: REQUIRE_R2
+        value: "true"
+      - key: REQUIRE_REDIS
+        value: "true"
+      - key: REQUIRE_GEMINI
+        value: "true"
+      - key: QUOTA_STORAGE_MB
+        value: "1024"
+      - key: QUOTA_DOCUMENT_CHUNKS
+        value: "100000"
+      - key: QUOTA_PAGES
+        value: "10000"
+      - key: QUOTA_ACTIVE_JOBS
+        value: "10"
+      - key: QUOTA_GEMINI_USD_MONTH
+        value: "25"
       - key: REDIS_URL
         fromService:
           type: keyvalue
@@ -75,6 +91,22 @@ services:
         sync: false
       - key: R2_REGION
         value: auto
+      - key: REQUIRE_R2
+        value: "true"
+      - key: REQUIRE_REDIS
+        value: "true"
+      - key: REQUIRE_GEMINI
+        value: "true"
+      - key: QUOTA_STORAGE_MB
+        value: "1024"
+      - key: QUOTA_DOCUMENT_CHUNKS
+        value: "100000"
+      - key: QUOTA_PAGES
+        value: "10000"
+      - key: QUOTA_ACTIVE_JOBS
+        value: "10"
+      - key: QUOTA_GEMINI_USD_MONTH
+        value: "25"
       - key: REDIS_URL
         fromService:
           type: keyvalue
@@ -96,6 +128,36 @@ services:
         sync: false
       - key: GEMINI_OUTPUT_USD_PER_1M
         sync: false
+  - type: cron
+    name: chat-with-docs-cleanup
+    runtime: docker
+    plan: starter
+    schedule: "0 3 * * *"
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python lifecycle_cleanup.py
+    envVars:
+      - key: DURABLE_STORAGE_MODE
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: R2_ENDPOINT_URL
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_REGION
+        value: auto
+      - key: RETENTION_EXPORT_DAYS
+        value: "30"
+      - key: RETENTION_JOB_DAYS
+        value: "30"
+      - key: RETENTION_USAGE_DAYS
+        value: "90"
+      - key: RETENTION_ORPHAN_DAYS
+        value: "2"
   - type: keyvalue
     name: chat-with-docs-queue
     plan: 256mb

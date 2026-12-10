@@ -85,7 +85,7 @@ Exit criteria:
 
 Goal: remove production data from local SQLite, JSON, and FAISS files.
 
-Status: storage adapter and migration phase implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, ordered SQL migrations, a fixed-dimension `pgvector` column and HNSW cosine index, PostgreSQL document metadata/vector/chat/audit tables, original-upload and export object storage hooks, and local fallback behavior. The remaining work is the production migration cutover, local-collection import tooling, retention/deletion policies, orphan-object cleanup, and backup/restore testing.
+Status: storage adapter, migration, and lifecycle phase implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, ordered SQL migrations, a fixed-dimension `pgvector` column and HNSW cosine index, PostgreSQL document metadata/vector/chat/audit tables, durable collection deletion, retention cleanup, R2 orphan cleanup, original-upload and export object storage hooks, and local fallback behavior. The remaining work is the production migration cutover, local-collection import tooling, and backup/restore testing.
 
 Code changes:
 
@@ -171,7 +171,7 @@ Exit criteria:
 
 Goal: operate the service safely and understand cost, performance, and failures.
 
-Status: Optional Sentry initialization, structured JSON logs, retrieval/worker/AI latency metrics, Gemini token and configurable cost telemetry, and durable model-usage records are implemented. Production alert rules, quotas, health checks, and backup verification remain follow-up work.
+Status: Optional Sentry initialization, structured JSON logs, retrieval/worker/AI latency metrics, Gemini token and configurable cost telemetry, durable model-usage records, dependency readiness checks, workspace quotas, and a scheduled lifecycle cleanup command are implemented. Production alert rules and backup verification remain follow-up work.
 
 Code changes:
 
@@ -179,7 +179,7 @@ Code changes:
 - Add structured logs with request ID, workspace ID, user ID, job ID, and outcome.
 - Track upload size, processing duration, queue time, retrieval latency, model latency, and failure rate.
 - Track Gemini token usage and estimated cost where provider metadata is available.
-- Add per-user and per-workspace quotas for storage, documents, pages, jobs, and AI usage.
+- Add per-workspace quotas for storage, documents, pages, jobs, and AI usage; per-user billing limits remain a later refinement.
 - Add health and readiness checks for PostgreSQL, Redis, R2, and the AI provider.
 - Add backup verification and restore testing.
 

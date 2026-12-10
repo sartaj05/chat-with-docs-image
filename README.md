@@ -38,6 +38,7 @@ Implemented feature areas:
 - Optional Sentry monitoring, structured JSON logs, latency metrics, and Gemini usage/cost telemetry.
 - Auth0-subject-backed workspace identities and PostgreSQL memberships with owner/admin/editor/viewer roles.
 - Versioned PostgreSQL migrations with fixed-dimension pgvector storage and an HNSW cosine index.
+- Production readiness checks, workspace quotas, durable collection deletion, retention, and R2 orphan cleanup.
 - Local account registration, login, logout, isolated workspaces, and persisted chat history.
 
 Authentication supports local SQLite accounts with PBKDF2 password hashes and Streamlit OIDC. The OIDC flow uses the unnamed `[auth]` provider from `.streamlit/secrets.toml`; deployment configuration is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
@@ -47,6 +48,8 @@ Collection imports accept JSON documents and metadata only. Any supplied FAISS i
 CI runs compilation and pytest through `.github/workflows/ci.yml`. A Docker-based Render deployment template is provided in `render.yaml` with a persistent `/app/data` disk. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment and storage guidance.
 
 When PostgreSQL storage is enabled, set `VECTOR_DIMENSIONS` consistently for the embedding model and run `python migrate.py` before the first application start. Existing vectors with a different dimension are rejected during migration so they can be re-embedded intentionally.
+
+Use `python healthcheck.py` to verify PostgreSQL/pgvector, R2, Redis, and required Gemini configuration. Run `python lifecycle_cleanup.py --dry-run` before scheduling `python lifecycle_cleanup.py` as a daily production maintenance task.
 
 External integration tests are opt-in: set `RUN_EXTERNAL_TESTS=1` with `GOOGLE_API_KEY` for Gemini, or set `RUN_OLLAMA_TESTS=1` with a running local Ollama service. Plain `pytest` skips these network-dependent tests.
 

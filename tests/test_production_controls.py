@@ -1,0 +1,52 @@
+import pytest
+
+from healthcheck import run_health_checks
+from production_controls import QuotaConfig, QuotaExceeded, quota_violations, raise_for_quota
+
+
+def test_quota_config_reads_limits_and_allows_zero(monkeypatch):
+    monkeypatch.setenv("QUOTA_STORAGE_MB", "2")
+    monkeypatch.setenv("QUOTA_DOCUMENT_CHUNKS", "0")
+    monkeypatch.setenv("QUOTA_PAGES", "4")
+    monkeypatch.setenv("QUOTA_ACTIVE_JOBS", "1")
+    monkeypatch.setenv("QUOTA_GEMINI_USD_MONTH", "3.5")
+
+    config = QuotaConfig.from_env()
+
+    assert config.storage_bytes == 2 * 1024 * 1024
+    assert config.document_chunks == 0
+    assert config.pages == 4
+    assert config.active_jobs == 1
+    assert config.gemini_cost_usd_month == 3.5
+
+
+def test_quota_validation_reports_projected_usage():
+    config = QuotaConfig(storage_bytes=100, document_chunks=2, pages=0, active_jobs=1, gemini_cost_usd_month=5)
+    usage = {"storage_bytes": 90, "document_chunks": 1, "active_jobs": 1, "gemini_cost_usd_month": 4}
+
+    violations = quota_violations(
+        usage,
+        config,
+        {"storage_bytes": 20, "document_chunks": 2, "gemini_cost_usd_month": 2},
+    )
+
+    assert any("storage quota exceeded" in item for item in violations)
+    assert any("document chunks quota exceeded" in item for item in violations)
+    assert any("monthly Gemini cost quota exceeded" in item for item in violations)
+    assert not any("pages quota exceeded" in item for item in violations)
+    with pytest.raises(QuotaExceeded):
+        raise_for_quota(usage, config, {"active_jobs": 1})
+
+
+def test_local_health_check_skips_production_dependencies(monkeypatch):
+    monkeypatch.setenv("DURABLE_STORAGE_MODE", "local")
+    monkeypatch.delenv("REQUIRE_GEMINI", raising=False)
+    monkeypatch.delenv("REQUIRE_R2", raising=False)
+    monkeypatch.delenv("REQUIRE_REDIS", raising=False)
+
+    report = run_health_checks()
+
+    assert report["ready"] is True
+    assert report["checks"]["postgres"]["status"] == "skipped"
+    assert report["checks"]["r2"]["status"] == "skipped"
+    assert report["checks"]["redis"]["status"] == "skipped"

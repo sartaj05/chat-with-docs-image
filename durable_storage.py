@@ -13,9 +13,11 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from production_controls import QuotaConfig, raise_for_quota
 
 
 class DurableStorageError(RuntimeError):
@@ -104,6 +106,16 @@ class DurableStorage:
             "r2_configured": self.r2_enabled,
         }
 
+    @staticmethod
+    def _page_keys(documents: Iterable[Dict[str, Any]]) -> set[Tuple[str, str]]:
+        page_keys = set()
+        for document in documents:
+            metadata = document.get("metadata", {}) or {}
+            file_name = str(metadata.get("file_name", "Unknown"))
+            page = metadata.get("page")
+            page_keys.add((file_name, str(page) if page is not None else "__document__"))
+        return page_keys
+
     def _connect(self):
         if not self.database_url:
             raise DurableStorageError("DATABASE_URL is not configured.")
@@ -184,6 +196,7 @@ class DurableStorage:
         workspace_id, collection_name = self._workspace_scope(workspace_id, collection_name)
         embedding_values = list(embeddings) if embeddings is not None else []
         rows = list(documents)
+        self.enforce_collection_quota(workspace_id, collection_name, rows)
         validated_embeddings = [
             vector_literal(embedding, expected_dimensions=self.vector_dimensions)
             for embedding in embedding_values
@@ -295,6 +308,145 @@ class DurableStorage:
                     ]
         except Exception as error:
             raise DurableStorageError(f"PostgreSQL vector search failed: {error}") from error
+
+    def get_workspace_usage(
+        self,
+        workspace_id: str,
+        exclude_collection: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return durable usage counters for quota checks and operations views."""
+        if not self.postgres_read_enabled:
+            return {
+                "storage_bytes": 0,
+                "document_chunks": 0,
+                "pages": 0,
+                "active_jobs": 0,
+                "gemini_cost_usd_month": 0.0,
+            }
+        self.initialize_schema()
+        collection_clause = ""
+        collection_params: List[Any] = []
+        if exclude_collection:
+            collection_clause = " AND (collection_name IS NULL OR collection_name <> %s)"
+            collection_params.append(exclude_collection)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COALESCE(SUM(size_bytes), 0) AS value "
+                        "FROM app_objects WHERE workspace_id = %s"
+                        + collection_clause,
+                        [workspace_id, *collection_params],
+                    )
+                    storage_bytes = int(cursor.fetchone()["value"] or 0)
+                    cursor.execute(
+                        "SELECT COUNT(*) AS value FROM app_documents "
+                        "WHERE workspace_id = %s" + collection_clause,
+                        [workspace_id, *collection_params],
+                    )
+                    document_chunks = int(cursor.fetchone()["value"] or 0)
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS value
+                        FROM (
+                            SELECT DISTINCT file_name,
+                                COALESCE(metadata->>'page', '__document__') AS page_key
+                            FROM app_documents
+                            WHERE workspace_id = %s
+                        """ + collection_clause + ") AS page_usage",
+                        [workspace_id, *collection_params],
+                    )
+                    pages = int(cursor.fetchone()["value"] or 0)
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS value
+                        FROM app_processing_jobs
+                        WHERE workspace_id = %s
+                          AND status IN ('queued', 'processing')
+                        """,
+                        (workspace_id,),
+                    )
+                    active_jobs = int(cursor.fetchone()["value"] or 0)
+                    cursor.execute(
+                        """
+                        SELECT COALESCE(SUM(estimated_cost_usd), 0) AS value
+                        FROM app_model_usage
+                        WHERE workspace_id = %s
+                          AND created_at >= date_trunc('month', NOW())
+                        """,
+                        (workspace_id,),
+                    )
+                    monthly_cost = float(cursor.fetchone()["value"] or 0)
+                    return {
+                        "storage_bytes": storage_bytes,
+                        "document_chunks": document_chunks,
+                        "pages": pages,
+                        "active_jobs": active_jobs,
+                        "gemini_cost_usd_month": monthly_cost,
+                    }
+        except Exception as error:
+            raise DurableStorageError(f"Could not calculate workspace usage: {error}") from error
+
+    def enforce_upload_quota(
+        self,
+        workspace_id: str,
+        incoming_bytes: int = 0,
+        incoming_jobs: int = 0,
+    ) -> Dict[str, Any]:
+        if not self.postgres_read_enabled:
+            return {}
+        usage = self.get_workspace_usage(workspace_id)
+        raise_for_quota(
+            usage,
+            QuotaConfig.from_env(),
+            {
+                "storage_bytes": max(0, int(incoming_bytes)),
+                "active_jobs": max(0, int(incoming_jobs)),
+            },
+        )
+        return usage
+
+    def enforce_collection_quota(
+        self,
+        workspace_id: str,
+        collection_name: str,
+        documents: Iterable[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if not self.postgres_read_enabled:
+            return {}
+        rows = list(documents)
+        usage = self.get_workspace_usage(workspace_id, exclude_collection=collection_name)
+        projected = {
+            "document_chunks": len(rows),
+            "pages": len(self._page_keys(rows)),
+        }
+        raise_for_quota(usage, QuotaConfig.from_env(), projected)
+        return usage
+
+    def enforce_model_usage_quota(self, workspace_id: str, additional_cost_usd: float) -> Dict[str, Any]:
+        if not self.postgres_read_enabled or additional_cost_usd <= 0:
+            return {}
+        usage = self.get_workspace_usage(workspace_id)
+        raise_for_quota(
+            usage,
+            QuotaConfig.from_env(),
+            {"gemini_cost_usd_month": float(additional_cost_usd)},
+        )
+        return usage
+
+    def enforce_model_usage_budget(self, workspace_id: str) -> Dict[str, Any]:
+        """Block new model calls once the recorded monthly budget is exhausted."""
+        if not self.postgres_read_enabled:
+            return {}
+        usage = self.get_workspace_usage(workspace_id)
+        limit = QuotaConfig.from_env().gemini_cost_usd_month
+        if limit and float(usage.get("gemini_cost_usd_month", 0) or 0) >= limit:
+            raise_for_quota(
+                usage,
+                QuotaConfig.from_env(),
+                {"gemini_cost_usd_month": max(0.01, limit * 0.001)},
+            )
+        return usage
 
     def save_file_metadata(self, workspace_id: str, collection_name: str, metadata: Dict[str, Any]) -> None:
         if not self.postgres_enabled:
@@ -550,6 +702,11 @@ class DurableStorage:
         if not self.postgres_enabled:
             return
         self.initialize_schema()
+        if workspace_id and float(usage.get("estimated_cost_usd", 0) or 0) > 0:
+            self.enforce_model_usage_quota(
+                workspace_id,
+                float(usage.get("estimated_cost_usd", 0) or 0),
+            )
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
@@ -872,3 +1029,210 @@ class DurableStorage:
         client = self._get_r2_client()
         response = client.get_object(Bucket=self.r2_bucket_name, Key=object_key)
         return response["Body"].read()
+
+    def _delete_r2_keys(self, object_keys: Iterable[str]) -> int:
+        keys = [key for key in object_keys if key]
+        if not keys:
+            return 0
+        client = self._get_r2_client()
+        deleted = 0
+        for object_key in keys:
+            client.delete_object(Bucket=self.r2_bucket_name, Key=object_key)
+            deleted += 1
+        return deleted
+
+    def delete_collection(self, workspace_id: str, collection_name: str) -> Dict[str, int]:
+        """Delete collection rows and their tracked R2 objects."""
+        if not self.postgres_enabled:
+            return {"documents": 0, "objects": 0, "jobs": 0}
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT object_key FROM app_objects WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    object_keys = [row["object_key"] for row in cursor.fetchall()]
+                    cursor.execute(
+                        "DELETE FROM app_documents WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    documents = cursor.rowcount
+                    cursor.execute(
+                        "DELETE FROM app_file_metadata WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    cursor.execute(
+                        "DELETE FROM app_chat_messages WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    cursor.execute(
+                        "DELETE FROM app_answer_feedback WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    cursor.execute(
+                        "DELETE FROM app_processing_jobs WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    jobs = cursor.rowcount
+                    cursor.execute(
+                        "DELETE FROM app_objects WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+            if object_keys and self.r2_enabled:
+                self._delete_r2_keys(object_keys)
+            return {"documents": documents, "objects": len(object_keys), "jobs": jobs}
+        except DurableStorageError:
+            raise
+        except Exception as error:
+            raise DurableStorageError(f"Could not delete durable collection data: {error}") from error
+
+    def delete_file_objects(self, workspace_id: str, collection_name: str, file_name: str) -> int:
+        """Delete source objects referenced by a document file."""
+        if not self.postgres_enabled:
+            return 0
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT DISTINCT metadata->>'source_object_key' AS object_key
+                        FROM app_documents
+                        WHERE workspace_id = %s
+                          AND collection_name = %s
+                          AND file_name = %s
+                          AND metadata->>'source_object_key' IS NOT NULL
+                        """,
+                        (workspace_id, collection_name, file_name),
+                    )
+                    object_keys = [row["object_key"] for row in cursor.fetchall()]
+                    if object_keys:
+                        placeholders = ",".join(["%s"] * len(object_keys))
+                        cursor.execute(
+                            f"DELETE FROM app_objects WHERE object_key IN ({placeholders})",
+                            object_keys,
+                        )
+            if object_keys and self.r2_enabled:
+                self._delete_r2_keys(object_keys)
+            return len(object_keys)
+        except DurableStorageError:
+            raise
+        except Exception as error:
+            raise DurableStorageError(f"Could not delete durable file objects: {error}") from error
+
+    def cleanup_data_lifecycle(
+        self,
+        export_retention_days: Optional[int] = None,
+        job_retention_days: Optional[int] = None,
+        usage_retention_days: Optional[int] = None,
+        orphan_retention_days: Optional[int] = None,
+        orphan_limit: int = 1000,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Apply retention policies and remove old untracked R2 objects."""
+        if not self.postgres_enabled:
+            return {"status": "skipped", "reason": "PostgreSQL storage is disabled"}
+        self.initialize_schema()
+        export_days = max(1, int(export_retention_days or os.getenv("RETENTION_EXPORT_DAYS", "30")))
+        job_days = max(1, int(job_retention_days or os.getenv("RETENTION_JOB_DAYS", "30")))
+        usage_days = max(1, int(usage_retention_days or os.getenv("RETENTION_USAGE_DAYS", "90")))
+        orphan_days = max(1, int(orphan_retention_days or os.getenv("RETENTION_ORPHAN_DAYS", "2")))
+        now = datetime.now(timezone.utc)
+        export_cutoff = now - timedelta(days=export_days)
+        job_cutoff = now - timedelta(days=job_days)
+        usage_cutoff = now - timedelta(days=usage_days)
+        orphan_cutoff = now - timedelta(days=orphan_days)
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT object_key
+                        FROM app_objects
+                        WHERE object_kind IN ('export', 'preview')
+                          AND created_at < %s
+                        """,
+                        (export_cutoff,),
+                    )
+                    expired_object_keys = [row["object_key"] for row in cursor.fetchall()]
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS value
+                        FROM app_processing_jobs
+                        WHERE status IN ('completed', 'failed', 'cancelled')
+                          AND updated_at < %s
+                        """,
+                        (job_cutoff,),
+                    )
+                    old_jobs = int(cursor.fetchone()["value"] or 0)
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS value
+                        FROM app_model_usage
+                        WHERE created_at < %s
+                        """,
+                        (usage_cutoff,),
+                    )
+                    old_usage = int(cursor.fetchone()["value"] or 0)
+                    if not dry_run:
+                        if expired_object_keys:
+                            placeholders = ",".join(["%s"] * len(expired_object_keys))
+                            cursor.execute(
+                                f"DELETE FROM app_objects WHERE object_key IN ({placeholders})",
+                                expired_object_keys,
+                            )
+                        cursor.execute(
+                            """
+                            DELETE FROM app_processing_jobs
+                            WHERE status IN ('completed', 'failed', 'cancelled')
+                              AND updated_at < %s
+                            """,
+                            (job_cutoff,),
+                        )
+                        cursor.execute("DELETE FROM app_model_usage WHERE created_at < %s", (usage_cutoff,))
+
+            deleted_expired_objects = 0
+            if expired_object_keys and self.r2_enabled and not dry_run:
+                deleted_expired_objects = self._delete_r2_keys(expired_object_keys)
+
+            orphan_keys: List[str] = []
+            if self.r2_enabled:
+                with self._connect() as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT object_key FROM app_objects")
+                        tracked_keys = {row["object_key"] for row in cursor.fetchall()}
+                client = self._get_r2_client()
+                paginator = client.get_paginator("list_objects_v2")
+                for page in paginator.paginate(Bucket=self.r2_bucket_name):
+                    for item in page.get("Contents", []):
+                        if len(orphan_keys) >= max(1, int(orphan_limit)):
+                            break
+                        last_modified = item.get("LastModified")
+                        if item.get("Key") not in tracked_keys and last_modified and last_modified < orphan_cutoff:
+                            orphan_keys.append(item["Key"])
+                    if len(orphan_keys) >= max(1, int(orphan_limit)):
+                        break
+            deleted_orphans = 0
+            if orphan_keys and not dry_run:
+                deleted_orphans = self._delete_r2_keys(orphan_keys)
+            return {
+                "status": "dry_run" if dry_run else "completed",
+                "expired_objects": len(expired_object_keys),
+                "expired_objects_deleted": deleted_expired_objects,
+                "old_jobs": old_jobs,
+                "old_usage_records": old_usage,
+                "orphan_objects": len(orphan_keys),
+                "orphan_objects_deleted": deleted_orphans,
+                "retention_days": {
+                    "exports": export_days,
+                    "jobs": job_days,
+                    "usage": usage_days,
+                    "orphans": orphan_days,
+                },
+            }
+        except DurableStorageError:
+            raise
+        except Exception as error:
+            raise DurableStorageError(f"Could not clean up durable data: {error}") from error
