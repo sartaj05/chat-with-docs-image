@@ -107,8 +107,19 @@ MAX_IMPORT_ZIP_UNCOMPRESSED_BYTES = (
 )
 MAX_PDF_PAGES = read_positive_int_env("MAX_PDF_PAGES", 200)
 PROCESSING_TIMEOUT_SECONDS = read_positive_int_env("PROCESSING_TIMEOUT_SECONDS", 180)
+SESSION_TTL_SECONDS = read_positive_int_env("SESSION_TTL_SECONDS", 8 * 60 * 60)
+LOGIN_MAX_ATTEMPTS = read_positive_int_env("LOGIN_MAX_ATTEMPTS", 5)
+LOGIN_LOCKOUT_SECONDS = read_positive_int_env("LOGIN_LOCKOUT_SECONDS", 15 * 60)
+ALLOW_LOCAL_AUTH = os.getenv("ALLOW_LOCAL_AUTH", "1").strip().lower() not in {"0", "false", "no"}
 SAFE_COLLECTION_FILES = {DOCUMENTS_JSON, FILE_METADATA_JSON, CHAT_HISTORY_JSON}
 IGNORED_COLLECTION_FILES = {"index.faiss", "index.pkl"}
+
+ROLE_PERMISSIONS = {
+    "owner": {"view", "edit", "delete", "export", "manage_members", "view_audit"},
+    "admin": {"view", "edit", "delete", "export", "manage_members", "view_audit"},
+    "editor": {"view", "edit", "export"},
+    "viewer": {"view", "export"},
+}
 
 
 class ProcessingLimitExceeded(RuntimeError):
@@ -543,6 +554,14 @@ def initialize_session_state():
         st.session_state.active_collection = DEFAULT_COLLECTION
     if "authenticated_user" not in st.session_state:
         st.session_state.authenticated_user = None
+    if "auth_source" not in st.session_state:
+        st.session_state.auth_source = None
+    if "authenticated_at" not in st.session_state:
+        st.session_state.authenticated_at = None
+    if "last_activity_at" not in st.session_state:
+        st.session_state.last_activity_at = None
+    if "auth_notice" not in st.session_state:
+        st.session_state.auth_notice = None
     if "ai_provider" not in st.session_state:
         st.session_state.ai_provider = AI_GEMINI
     if "ollama_chat_model" not in st.session_state:
@@ -589,6 +608,29 @@ def initialize_auth_database():
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_security (
+                username TEXT PRIMARY KEY,
+                role TEXT NOT NULL DEFAULT 'owner',
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until REAL,
+                last_login_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                action TEXT NOT NULL,
+                target TEXT,
+                details TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         if os.path.exists(USERS_FILE):
             try:
                 with open(USERS_FILE, "r", encoding="utf-8") as file:
@@ -601,6 +643,204 @@ def initialize_auth_database():
                 connection.commit()
             except (OSError, json.JSONDecodeError):
                 pass
+        for (username,) in connection.execute("SELECT username FROM users").fetchall():
+            connection.execute(
+                "INSERT OR IGNORE INTO user_security(username) VALUES (?)",
+                (username,)
+            )
+        connection.commit()
+
+
+def utc_now_iso() -> str:
+    return datetime.utcnow().isoformat(timespec="seconds") + "Z"
+
+
+def audit_event(action: str, username: str = None, target: str = "", details: Dict[str, Any] = None) -> None:
+    """Record a security or workspace event without exposing secrets."""
+    initialize_auth_database()
+    actor = username or st.session_state.get("authenticated_user")
+    safe_details = details or {}
+    with sqlite3.connect(AUTH_DB) as connection:
+        connection.execute(
+            "INSERT INTO audit_events(username, action, target, details, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor, action, target, json.dumps(safe_details, ensure_ascii=False), utc_now_iso())
+        )
+        connection.commit()
+
+
+def get_audit_events(username: str = None, limit: int = 50) -> List[Dict[str, Any]]:
+    initialize_auth_database()
+    actor = username or st.session_state.get("authenticated_user")
+    query = (
+        "SELECT username, action, target, details, created_at FROM audit_events "
+        "WHERE username = ? ORDER BY id DESC LIMIT ?"
+    )
+    with sqlite3.connect(AUTH_DB) as connection:
+        rows = connection.execute(query, (actor, max(1, min(limit, 200)))).fetchall()
+    events = []
+    for event_username, action, target, details, created_at in rows:
+        try:
+            parsed_details = json.loads(details or "{}")
+        except json.JSONDecodeError:
+            parsed_details = {}
+        events.append({
+            "username": event_username,
+            "action": action,
+            "target": target or "",
+            "details": parsed_details,
+            "created_at": created_at,
+        })
+    return events
+
+
+def get_user_security(username: str) -> Dict[str, Any]:
+    clean_username = sanitize_collection_name(username)
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        row = connection.execute(
+            "SELECT role, failed_attempts, locked_until, last_login_at FROM user_security WHERE username = ?",
+            (clean_username,)
+        ).fetchone()
+    if not row:
+        return {"role": "owner", "failed_attempts": 0, "locked_until": None, "last_login_at": None}
+    return {
+        "role": row[0] if row[0] in ROLE_PERMISSIONS else "owner",
+        "failed_attempts": int(row[1] or 0),
+        "locked_until": float(row[2]) if row[2] is not None else None,
+        "last_login_at": row[3],
+    }
+
+
+def get_user_role(username: str = None) -> str:
+    actor = username or st.session_state.get("authenticated_user")
+    if not actor:
+        return "viewer"
+    return get_user_security(actor)["role"]
+
+
+def has_permission(permission: str, username: str = None) -> bool:
+    return permission in ROLE_PERMISSIONS.get(get_user_role(username), {"view"})
+
+
+def set_user_role(username: str, role: str, actor: str = None) -> Tuple[bool, str]:
+    clean_username = sanitize_collection_name(username)
+    if role not in ROLE_PERMISSIONS:
+        return False, "Unknown role."
+    if not has_permission("manage_members", actor):
+        return False, "You do not have permission to manage roles."
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        user_exists = connection.execute(
+            "SELECT 1 FROM users WHERE username = ?",
+            (clean_username,)
+        ).fetchone()
+        if not user_exists:
+            return False, "That local account does not exist."
+        connection.execute(
+            "UPDATE user_security SET role = ? WHERE username = ?",
+            (role, clean_username)
+        )
+        connection.commit()
+    audit_event(
+        "role_changed",
+        username=actor,
+        target=clean_username,
+        details={"role": role}
+    )
+    return True, f"Role updated to {role}."
+
+
+def render_security_controls() -> None:
+    role = get_user_role()
+    st.caption(f"Access role: **{role}**")
+    if not has_permission("manage_members"):
+        return
+    with st.expander("Security & access", expanded=False):
+        users = load_users()
+        if users:
+            target_user = st.selectbox("Account", sorted(users), key="security_target_user")
+            target_role = st.selectbox(
+                "Role",
+                list(ROLE_PERMISSIONS),
+                index=list(ROLE_PERMISSIONS).index(get_user_role(target_user)),
+                key="security_target_role"
+            )
+            if st.button("Update account role", key="update_account_role", use_container_width=True):
+                success, message = set_user_role(target_user, target_role)
+                (st.success if success else st.error)(message)
+        events = get_audit_events(limit=10)
+        if events:
+            st.markdown("**Recent activity**")
+            for event in events:
+                st.caption(f"{event['created_at']} · {event['action']} · {event['target']}")
+
+
+def login_lockout_remaining(username: str) -> int:
+    security = get_user_security(username)
+    locked_until = security.get("locked_until")
+    if not locked_until:
+        return 0
+    remaining = int(locked_until - time.time())
+    return max(0, remaining)
+
+
+def record_login_failure(username: str) -> int:
+    clean_username = sanitize_collection_name(username)
+    initialize_auth_database()
+    security = get_user_security(clean_username)
+    failures = security["failed_attempts"] + 1
+    locked_until = None
+    if failures >= LOGIN_MAX_ATTEMPTS:
+        locked_until = time.time() + LOGIN_LOCKOUT_SECONDS
+    with sqlite3.connect(AUTH_DB) as connection:
+        connection.execute(
+            "UPDATE user_security SET failed_attempts = ?, locked_until = ? WHERE username = ?",
+            (failures, locked_until, clean_username)
+        )
+        connection.commit()
+    audit_event(
+        "login_failed",
+        username=clean_username,
+        details={"failed_attempts": failures, "locked": locked_until is not None}
+    )
+    return max(0, int((locked_until or 0) - time.time()))
+
+
+def record_login_success(username: str) -> None:
+    clean_username = sanitize_collection_name(username)
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        connection.execute(
+            "UPDATE user_security SET failed_attempts = 0, locked_until = NULL, last_login_at = ? WHERE username = ?",
+            (utc_now_iso(), clean_username)
+        )
+        connection.commit()
+    audit_event("login_success", username=clean_username)
+
+
+def set_authenticated_user(username: str, source: str) -> None:
+    st.session_state.authenticated_user = sanitize_collection_name(username)
+    st.session_state.auth_source = source
+    st.session_state.authenticated_at = time.time()
+    st.session_state.last_activity_at = time.time()
+    st.session_state.auth_notice = None
+
+
+def expire_local_session_if_needed() -> bool:
+    username = st.session_state.get("authenticated_user")
+    if not username or st.session_state.get("auth_source") != "local":
+        return False
+    last_activity = st.session_state.get("last_activity_at") or st.session_state.get("authenticated_at")
+    if last_activity and time.time() - last_activity > SESSION_TTL_SECONDS:
+        audit_event("session_expired", username=username)
+        st.session_state.authenticated_user = None
+        st.session_state.auth_source = None
+        st.session_state.authenticated_at = None
+        st.session_state.last_activity_at = None
+        st.session_state.auth_notice = "Your session expired. Please sign in again."
+        return True
+    st.session_state.last_activity_at = time.time()
+    return False
 
 
 def load_users() -> Dict:
@@ -642,6 +882,7 @@ def register_user(username: str, password: str) -> Tuple[bool, str]:
             connection.commit()
     except sqlite3.IntegrityError:
         return False, "That username already exists."
+    audit_event("account_created", username=username)
     migrate_legacy_collections(username)
     return True, "Account created."
 
@@ -657,9 +898,16 @@ def get_oidc_user() -> str:
 
 
 def render_auth_gate() -> bool:
+    expire_local_session_if_needed()
+    if st.session_state.get("auth_notice"):
+        st.warning(st.session_state.auth_notice)
+        st.session_state.auth_notice = None
+
     oidc_user = get_oidc_user()
     if oidc_user:
-        st.session_state.authenticated_user = oidc_user
+        if st.session_state.get("authenticated_user") != oidc_user or st.session_state.get("auth_source") != "oidc":
+            set_authenticated_user(oidc_user, "oidc")
+            audit_event("login_success", username=oidc_user, details={"provider": "oidc"})
         return True
     if st.session_state.get("authenticated_user"):
         return True
@@ -675,6 +923,10 @@ def render_auth_gate() -> bool:
                 st.login()
             except Exception as error:
                 st.error(f"OIDC sign-in is not configured: {error}")
+    if not ALLOW_LOCAL_AUTH:
+        st.info("Local username/password accounts are disabled. Use the configured OIDC provider.")
+        return False
+
     login_tab, register_tab = st.tabs(["Sign in", "Create account"])
 
     with login_tab:
@@ -685,12 +937,20 @@ def render_auth_gate() -> bool:
         if submitted:
             users = load_users()
             clean_username = sanitize_collection_name(username)
-            if clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
-                st.session_state.authenticated_user = clean_username
+            remaining = login_lockout_remaining(clean_username) if clean_username in users else 0
+            if remaining:
+                st.error(f"Too many failed attempts. Try again in about {remaining // 60 + 1} minutes.")
+            elif clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
+                record_login_success(clean_username)
+                set_authenticated_user(clean_username, "local")
                 st.session_state.active_collection = DEFAULT_COLLECTION
                 st.rerun()
             else:
-                st.error("Invalid username or password.")
+                lockout_remaining = record_login_failure(clean_username)
+                if lockout_remaining:
+                    st.error("Too many failed attempts. This account is temporarily locked.")
+                else:
+                    st.error("Invalid username or password.")
 
     with register_tab:
         with st.form("register_form"):
@@ -704,7 +964,7 @@ def render_auth_gate() -> bool:
             else:
                 success, message = register_user(new_username, new_password)
                 if success:
-                    st.session_state.authenticated_user = sanitize_collection_name(new_username)
+                    set_authenticated_user(new_username, "local")
                     st.session_state.active_collection = DEFAULT_COLLECTION
                     st.rerun()
                 else:
@@ -780,6 +1040,7 @@ def create_collection(collection_name: str):
     if not collection_name:
         return None
     os.makedirs(get_collection_path(collection_name), exist_ok=True)
+    audit_event("collection_created", target=collection_name)
     return collection_name
 
 
@@ -791,6 +1052,7 @@ def delete_collection(collection_name: str):
         shutil.rmtree(path)
     if collection_name in st.session_state.chat_histories:
         del st.session_state.chat_histories[collection_name]
+    audit_event("collection_deleted", target=collection_name)
     return True
 
 
@@ -813,6 +1075,7 @@ def reset_collection_index(collection_name: str):
         file_path = os.path.join(path, file_name)
         if os.path.exists(file_path):
             os.remove(file_path)
+    audit_event("collection_index_reset", target=collection_name)
 
 
 def get_timestamp_label():
@@ -842,6 +1105,7 @@ def export_selected_collection(collection_name: str):
     output_name = get_backup_file_name(collection_name)
     output_path = os.path.join(get_backups_dir(), output_name)
     zip_folder(collection_path, output_path)
+    audit_event("collection_exported", target=collection_name, details={"scope": "selected"})
     return output_path
 
 
@@ -854,6 +1118,7 @@ def export_all_collections():
     output_name = get_backup_file_name("all_collections_backup")
     output_path = os.path.join(get_backups_dir(), output_name)
     zip_folder(collections_dir, output_path)
+    audit_event("collection_exported", target="*", details={"scope": "all"})
     return output_path
 
 
@@ -924,6 +1189,7 @@ def import_collection_zip(uploaded_zip_file, collection_name: str):
         if os.path.exists(target_path):
             shutil.rmtree(target_path)
         os.replace(temp_path, target_path)
+        audit_event("collection_imported", target=collection_name)
         if documents:
             return True, f"Collection imported and reindexed as: {collection_name}"
         return True, f"Empty collection imported as: {collection_name}"
@@ -940,6 +1206,7 @@ def clear_all_collections():
     ensure_collections_dir()
     st.session_state.chat_histories = {}
     st.session_state.active_collection = DEFAULT_COLLECTION
+    audit_event("collections_cleared", target="*")
 
 
 def read_file_as_bytes(file_path: str):
@@ -2366,7 +2633,7 @@ def render_file_manager(collection_name: str):
             )
             action_a, action_b, action_c, action_d = st.columns(4)
             with action_a:
-                if st.button("Save", key=f"file_save_{collection_name}_{index}_{file_name}", use_container_width=True):
+                if st.button("Save", key=f"file_save_{collection_name}_{index}_{file_name}", use_container_width=True, disabled=not has_permission("edit")):
                     update_file_metadata(collection_name, file_name, category, tags_text)
                     st.success("Metadata saved.")
                     st.rerun()
@@ -2374,13 +2641,13 @@ def render_file_manager(collection_name: str):
                 if st.button("Preview", key=f"file_preview_{collection_name}_{index}_{file_name}", use_container_width=True):
                     st.session_state[f"preview_{collection_name}_{file_name}"] = True
             with action_c:
-                if st.button("Reindex", key=f"file_reindex_{collection_name}_{index}_{file_name}", use_container_width=True):
+                if st.button("Reindex", key=f"file_reindex_{collection_name}_{index}_{file_name}", use_container_width=True, disabled=not has_permission("edit")):
                     if rebuild_collection_index(collection_name):
                         st.success("Collection reindexed.")
                     else:
                         st.error("Reindex failed.")
             with action_d:
-                if st.button("Delete", key=f"file_delete_{collection_name}_{index}_{file_name}", use_container_width=True):
+                if st.button("Delete", key=f"file_delete_{collection_name}_{index}_{file_name}", use_container_width=True, disabled=not has_permission("delete")):
                     st.session_state[f"confirm_delete_{collection_name}_{file_name}"] = True
 
             if st.session_state.get(f"preview_{collection_name}_{file_name}"):
@@ -2392,13 +2659,13 @@ def render_file_manager(collection_name: str):
                 )
             if st.session_state.get(f"confirm_delete_{collection_name}_{file_name}"):
                 st.warning(f"Delete all indexed chunks for {file_name}?")
-                if st.button("Confirm delete", key=f"file_confirm_delete_{collection_name}_{index}_{file_name}"):
+                if st.button("Confirm delete", key=f"file_confirm_delete_{collection_name}_{index}_{file_name}", disabled=not has_permission("delete")):
                     if delete_collection_file(collection_name, file_name):
                         st.success("File deleted and collection reindexed.")
                         st.rerun()
                     st.error("File could not be deleted.")
             if rename_to.strip() != file_name:
-                if st.button("Apply rename", key=f"file_apply_rename_{collection_name}_{index}_{file_name}"):
+                if st.button("Apply rename", key=f"file_apply_rename_{collection_name}_{index}_{file_name}", disabled=not has_permission("edit")):
                     if rename_collection_file(collection_name, file_name, rename_to):
                         st.success("File renamed and collection reindexed.")
                         st.rerun()
@@ -2573,6 +2840,8 @@ def main():
     apply_custom_css()
     if not render_auth_gate():
         return
+    can_edit = has_permission("edit")
+    can_delete = has_permission("delete")
     st.markdown(
         """
         <div class="sidebar-open-helper">»</div>
@@ -2604,19 +2873,25 @@ def main():
         st.markdown(f"## 🗂️ Document Library · `{st.session_state.authenticated_user}`")
         if st.button("Log out", use_container_width=True):
             oidc_session = bool(get_oidc_user())
+            audit_event("logout")
             st.session_state.authenticated_user = None
             st.session_state.chat_histories = {}
+            st.session_state.auth_source = None
+            st.session_state.authenticated_at = None
+            st.session_state.last_activity_at = None
             if oidc_session:
                 st.logout()
             else:
                 st.rerun()
+
+        render_security_controls()
 
         streaming_enabled = render_ai_settings()
         active_filters = render_search_filters()
 
         new_collection_name = st.text_input("Create collection", placeholder="Example: project_report")
 
-        if st.button("➕ Create Collection", use_container_width=True):
+        if st.button("➕ Create Collection", use_container_width=True, disabled=not can_edit):
             created_name = create_collection(new_collection_name)
             if created_name:
                 st.session_state.active_collection = created_name
@@ -2687,7 +2962,7 @@ def main():
             import_name = st.text_input("Import as collection name", placeholder="Example: imported_project")
             import_zip = st.file_uploader("Upload collection ZIP", type=["zip"], key="collection_zip_import")
 
-            if st.button("📥 Import ZIP", use_container_width=True):
+            if st.button("📥 Import ZIP", use_container_width=True, disabled=not can_edit):
                 if import_zip is None:
                     st.warning("Please upload a ZIP file.")
                 else:
@@ -2702,7 +2977,7 @@ def main():
             st.warning("This removes all local collections from this computer.")
             confirm_clear = st.text_input("Type CLEAR to confirm", key="clear_all_confirm")
 
-            if st.button("🧨 Clear All Local Collections", use_container_width=True):
+            if st.button("🧨 Clear All Local Collections", use_container_width=True, disabled=not can_delete):
                 if confirm_clear == "CLEAR":
                     clear_all_collections()
                     st.success("All local collections cleared.")
@@ -2754,15 +3029,15 @@ def main():
                     unsafe_allow_html=True
                 )
 
-        process_button = st.button("🚀 Process Files Into Collection", use_container_width=True)
+        process_button = st.button("🚀 Process Files Into Collection", use_container_width=True, disabled=not can_edit)
 
-        if st.button("🧹 Reset Selected Collection Index", use_container_width=True):
+        if st.button("🧹 Reset Selected Collection Index", use_container_width=True, disabled=not can_edit):
             reset_collection_index(active_collection)
             clear_chat_history(active_collection)
             st.success(f"Index and chat reset for: {active_collection}")
 
         if active_collection != DEFAULT_COLLECTION:
-            if st.button("🗑️ Delete Selected Collection", use_container_width=True):
+            if st.button("🗑️ Delete Selected Collection", use_container_width=True, disabled=not can_delete):
                 deleted = delete_collection(active_collection)
                 if deleted:
                     st.session_state.active_collection = DEFAULT_COLLECTION
@@ -2770,7 +3045,7 @@ def main():
                 else:
                     st.warning("Default collection cannot be deleted.")
 
-        if st.button("💬 Clear Collection Chat", use_container_width=True):
+        if st.button("💬 Clear Collection Chat", use_container_width=True, disabled=not can_edit):
             clear_chat_history(active_collection)
             st.success("Chat history cleared for this collection.")
 

@@ -2,6 +2,8 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
+import time
 import zipfile
 
 from langchain_core.documents import Document
@@ -71,6 +73,8 @@ def test_collection_import_rebuilds_index_without_importing_pickle(monkeypatch, 
     monkeypatch.setattr(app, "COLLECTIONS_DIR", str(data_dir / "collections"))
     monkeypatch.setattr(app, "BACKUPS_DIR", str(data_dir / "backups"))
     monkeypatch.setattr(app, "WORKSPACES_DIR", str(data_dir / "workspaces"))
+    monkeypatch.setattr(app, "AUTH_DB", str(data_dir / "auth.db"))
+    monkeypatch.setattr(app, "USERS_FILE", str(data_dir / "users.json"))
     monkeypatch.setattr(app, "get_embeddings", lambda: FakeEmbeddings())
     app.st.session_state["authenticated_user"] = None
 
@@ -101,6 +105,8 @@ def test_collection_import_rebuilds_index_without_importing_pickle(monkeypatch, 
 
 def test_collection_import_rejects_unsafe_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "COLLECTIONS_DIR", str(tmp_path / "collections"))
+    monkeypatch.setattr(app, "AUTH_DB", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(app, "USERS_FILE", str(tmp_path / "users.json"))
     app.st.session_state["authenticated_user"] = None
 
     archive = io.BytesIO()
@@ -126,3 +132,54 @@ def test_upload_size_validation(monkeypatch):
     errors = app.validate_uploaded_files([UploadedFile()])
 
     assert errors == ["large.txt: maximum file size is 1 MB."]
+
+
+def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
+    auth_db = tmp_path / "auth.db"
+    monkeypatch.setattr(app, "AUTH_DB", str(auth_db))
+    monkeypatch.setattr(app, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(app, "LOGIN_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(app, "LOGIN_LOCKOUT_SECONDS", 120)
+
+    app.initialize_auth_database()
+    with sqlite3.connect(auth_db) as connection:
+        connection.execute(
+            "INSERT INTO users(username, password_hash, created_at) VALUES (?, ?, ?)",
+            ("alice", app.hash_password("correct-password"), app.utc_now_iso())
+        )
+        connection.execute(
+            "INSERT INTO users(username, password_hash, created_at) VALUES (?, ?, ?)",
+            ("bob", app.hash_password("correct-password"), app.utc_now_iso())
+        )
+        connection.commit()
+    app.initialize_auth_database()
+
+    for _ in range(3):
+        app.record_login_failure("alice")
+
+    assert app.login_lockout_remaining("alice") > 0
+    assert any(event["action"] == "login_failed" for event in app.get_audit_events("alice"))
+
+    app.st.session_state["authenticated_user"] = "alice"
+    assert app.get_user_role() == "owner"
+    success, message = app.set_user_role("bob", "viewer")
+    assert success, message
+    assert app.get_user_role("bob") == "viewer"
+    assert not app.has_permission("edit", "bob")
+
+    app.record_login_success("alice")
+    assert app.login_lockout_remaining("alice") == 0
+
+
+def test_local_session_expiry(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "AUTH_DB", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(app, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(app, "SESSION_TTL_SECONDS", 1)
+    app.st.session_state["authenticated_user"] = "alice"
+    app.st.session_state["auth_source"] = "local"
+    app.st.session_state["authenticated_at"] = time.time() - 10
+    app.st.session_state["last_activity_at"] = time.time() - 10
+
+    assert app.expire_local_session_if_needed()
+    assert app.st.session_state["authenticated_user"] is None
+    assert "expired" in app.st.session_state["auth_notice"].lower()
