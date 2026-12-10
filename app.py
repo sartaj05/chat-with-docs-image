@@ -670,7 +670,9 @@ def render_auth_gate() -> bool:
         st.info("For production deployments, configure Streamlit OIDC in secrets.toml and use the OIDC sign-in button.")
         if st.button("Sign in with configured OIDC", use_container_width=True):
             try:
-                st.login(os.getenv("OIDC_PROVIDER", "google"))
+                # The example secrets use Streamlit's unnamed [auth] provider.
+                # Calling st.login() loads client settings from that section.
+                st.login()
             except Exception as error:
                 st.error(f"OIDC sign-in is not configured: {error}")
     login_tab, register_tab = st.tabs(["Sign in", "Create account"])
@@ -2601,9 +2603,13 @@ def main():
     with st.sidebar:
         st.markdown(f"## 🗂️ Document Library · `{st.session_state.authenticated_user}`")
         if st.button("Log out", use_container_width=True):
+            oidc_session = bool(get_oidc_user())
             st.session_state.authenticated_user = None
             st.session_state.chat_histories = {}
-            st.rerun()
+            if oidc_session:
+                st.logout()
+            else:
+                st.rerun()
 
         streaming_enabled = render_ai_settings()
         active_filters = render_search_filters()
