@@ -1,2 +1,5 @@
 [server]
 maxUploadSize = 50
+
+[secrets]
+files = ["/etc/secrets/secrets.toml", ".streamlit/secrets.toml"]

@@ -31,6 +31,12 @@ services:
         value: "true"
       - key: REQUIRE_GEMINI
         value: "true"
+      - key: REQUIRE_OIDC
+        value: "true"
+      - key: ALLOW_LOCAL_AUTH
+        value: "false"
+      - key: STREAMLIT_AUTH_SECRETS_FILE
+        value: /etc/secrets/secrets.toml
       - key: QUOTA_STORAGE_MB
         value: "1024"
       - key: QUOTA_DOCUMENT_CHUNKS

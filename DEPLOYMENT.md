@@ -44,6 +44,13 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 
 The application uses the unnamed `[auth]` provider and calls `st.login()`. Do not add a provider name unless the code and secrets are changed together.
 
+For the Render Docker deployment, upload the same TOML as a secret file named
+`secrets.toml`. Render makes Docker secret files available under `/etc/secrets`, and the
+repository's `.streamlit/config.toml` is configured to load `/etc/secrets/secrets.toml`.
+The Render web service also sets `REQUIRE_OIDC=true` and `ALLOW_LOCAL_AUTH=false`, so the
+readiness check and the application will reject a missing OIDC configuration instead of
+falling back to local accounts.
+
 Never commit `.streamlit/secrets.toml`, API keys, OAuth client secrets, or cookie secrets. Use [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) only as a placeholder template.
 
 ### Auth0 workspace membership
@@ -144,6 +151,10 @@ Model usage is also written to the app_model_usage PostgreSQL table when durable
     python healthcheck.py
 
 In PostgreSQL mode it verifies PostgreSQL/pgvector, R2, Redis, and—when `REQUIRE_GEMINI=true`—the Gemini key configuration. The background worker runs the same checks before consuming jobs and exits with the failed dependency names if it is not ready.
+
+When `REQUIRE_OIDC=true`, the readiness command also verifies that Streamlit's `[auth]`
+section contains `redirect_uri`, `cookie_secret`, `client_id`, `client_secret`, and
+`server_metadata_url`. It does not print secret values.
 
 Workspace quotas are enforced for durable uploads, indexed chunks, extracted pages, active jobs, and recorded monthly Gemini cost. New Gemini calls are blocked once the recorded monthly budget is exhausted. Configure these variables on the web service and worker; set an individual limit to `0` to disable it:
 
