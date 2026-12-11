@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import tomllib
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from durable_storage import DurableStorage
@@ -41,6 +43,83 @@ def _skipped(message: str) -> Dict[str, Any]:
     return {"status": "skipped", "required": False, "latency_ms": 0.0, "message": message}
 
 
+def _oidc_secrets_candidates() -> list[Path]:
+    """Return likely Streamlit secrets locations without exposing their contents."""
+    candidates: list[Path] = []
+    explicit_path = os.getenv("STREAMLIT_AUTH_SECRETS_FILE", "").strip()
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    candidates.extend(
+        [
+            Path("/etc/secrets/secrets.toml"),
+            Path(__file__).resolve().parent / ".streamlit" / "secrets.toml",
+            Path.cwd() / ".streamlit" / "secrets.toml",
+            Path.home() / ".streamlit" / "secrets.toml",
+        ]
+    )
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        normalized = str(candidate.expanduser())
+        if normalized not in seen:
+            seen.add(normalized)
+            unique.append(Path(normalized))
+    return unique
+
+
+def _load_oidc_auth_config() -> Dict[str, Any]:
+    required_keys = {
+        "redirect_uri",
+        "cookie_secret",
+        "client_id",
+        "client_secret",
+        "server_metadata_url",
+    }
+    placeholder_values = {
+        "",
+        "xxx",
+        "replace-with-a-long-random-secret",
+        "your-oidc-client-id",
+        "your-oidc-client-secret",
+    }
+    parse_errors: list[str] = []
+
+    for path in _oidc_secrets_candidates():
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as secrets_file:
+                document = tomllib.load(secrets_file)
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            parse_errors.append(f"{path.name}: {type(error).__name__}")
+            continue
+
+        auth = document.get("auth")
+        if not isinstance(auth, dict):
+            return {"error": "[auth] section is missing."}
+        missing = sorted(key for key in required_keys if not str(auth.get(key, "")).strip())
+        if missing:
+            return {"error": "[auth] is missing required settings: " + ", ".join(missing)}
+        placeholders = sorted(
+            key for key in required_keys if str(auth.get(key, "")).strip() in placeholder_values
+        )
+        if placeholders:
+            return {"error": "[auth] contains placeholder settings: " + ", ".join(placeholders)}
+        return {"path": str(path)}
+
+    if parse_errors:
+        return {"error": "Could not parse Streamlit auth secrets (" + ", ".join(parse_errors) + ")."}
+    return {"error": "No Streamlit secrets.toml file was found."}
+
+
+def _check_oidc_auth() -> str:
+    result = _load_oidc_auth_config()
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+    return "OIDC auth configuration is present"
+
+
 def run_health_checks(
     storage: Optional[DurableStorage] = None,
     require_queue: Optional[bool] = None,
@@ -55,7 +134,13 @@ def run_health_checks(
         else require_postgres and _flag("REQUIRE_REDIS", True)
     )
     require_gemini = _flag("REQUIRE_GEMINI", False)
+    require_oidc = _flag("REQUIRE_OIDC", False)
     checks: Dict[str, Any] = {}
+
+    if require_oidc:
+        checks["oidc"] = _check(True, _check_oidc_auth)
+    else:
+        checks["oidc"] = _skipped("OIDC auth is not required for this configuration")
 
     if require_postgres:
         if not storage.database_url:

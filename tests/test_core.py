@@ -68,6 +68,27 @@ def test_authenticated_workspace_paths_are_isolated_with_absolute_data_dir(monke
         app.st.session_state["authenticated_user"] = None
 
 
+def test_authenticated_workspace_paths_are_isolated_between_users(monkeypatch, tmp_path):
+    workspaces_dir = tmp_path / "workspaces"
+    monkeypatch.setattr(app, "WORKSPACES_DIR", str(workspaces_dir))
+
+    try:
+        app.st.session_state["authenticated_user"] = "alice"
+        alice_collections = app.get_collections_dir()
+        alice_backups = app.get_backups_dir()
+
+        app.st.session_state["authenticated_user"] = "bob"
+        bob_collections = app.get_collections_dir()
+        bob_backups = app.get_backups_dir()
+
+        assert alice_collections != bob_collections
+        assert alice_backups != bob_backups
+        assert alice_collections.endswith(os.path.join("alice", "collections"))
+        assert bob_collections.endswith(os.path.join("bob", "collections"))
+    finally:
+        app.st.session_state["authenticated_user"] = None
+
+
 def test_collection_import_rebuilds_index_without_importing_pickle(monkeypatch, tmp_path):
     data_dir = tmp_path / "data"
     monkeypatch.setattr(app, "COLLECTIONS_DIR", str(data_dir / "collections"))

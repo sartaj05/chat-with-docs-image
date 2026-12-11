@@ -43,6 +43,7 @@ def test_local_health_check_skips_production_dependencies(monkeypatch):
     monkeypatch.delenv("REQUIRE_GEMINI", raising=False)
     monkeypatch.delenv("REQUIRE_R2", raising=False)
     monkeypatch.delenv("REQUIRE_REDIS", raising=False)
+    monkeypatch.delenv("REQUIRE_OIDC", raising=False)
 
     report = run_health_checks()
 
@@ -50,3 +51,32 @@ def test_local_health_check_skips_production_dependencies(monkeypatch):
     assert report["checks"]["postgres"]["status"] == "skipped"
     assert report["checks"]["r2"]["status"] == "skipped"
     assert report["checks"]["redis"]["status"] == "skipped"
+    assert report["checks"]["oidc"]["status"] == "skipped"
+
+
+def test_required_oidc_health_check_fails_without_secrets(monkeypatch, tmp_path):
+    monkeypatch.setenv("DURABLE_STORAGE_MODE", "local")
+    monkeypatch.setenv("REQUIRE_OIDC", "true")
+    monkeypatch.setenv("STREAMLIT_AUTH_SECRETS_FILE", str(tmp_path / "missing.toml"))
+
+    report = run_health_checks()
+
+    assert report["ready"] is False
+    assert report["checks"]["oidc"]["status"] == "failed"
+    assert "secrets.toml" in report["checks"]["oidc"]["message"]
+
+
+def test_required_oidc_health_check_accepts_complete_secrets(monkeypatch, tmp_path):
+    secrets_path = tmp_path / "secrets.toml"
+    secrets_path.write_text(
+        """GOOGLE_API_KEY = \"test-key\"\n\n[auth]\nredirect_uri = \"https://example.com/oauth2callback\"\ncookie_secret = \"test-cookie-secret\"\nclient_id = \"test-client-id\"\nclient_secret = \"test-client-secret\"\nserver_metadata_url = \"https://accounts.google.com/.well-known/openid-configuration\"\n""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DURABLE_STORAGE_MODE", "local")
+    monkeypatch.setenv("REQUIRE_OIDC", "true")
+    monkeypatch.setenv("STREAMLIT_AUTH_SECRETS_FILE", str(secrets_path))
+
+    report = run_health_checks()
+
+    assert report["ready"] is True
+    assert report["checks"]["oidc"]["status"] == "ok"
