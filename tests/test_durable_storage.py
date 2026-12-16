@@ -63,3 +63,38 @@ def test_auth0_subject_maps_to_stable_workspace_user_id():
     assert first == second
     assert first.startswith("usr_")
     assert len(first) == 36
+
+
+def test_r2_put_and_get_bytes_use_checksum_metadata(monkeypatch):
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://r2.example")
+    monkeypatch.setenv("R2_BUCKET_NAME", "docs")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "access")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "secret")
+
+    class Body:
+        def __init__(self, value):
+            self.value = value
+
+        def read(self):
+            return self.value
+
+    class FakeR2:
+        def __init__(self):
+            self.objects = {}
+            self.put_calls = []
+
+        def put_object(self, **kwargs):
+            self.put_calls.append(kwargs)
+            self.objects[kwargs["Key"]] = kwargs["Body"]
+
+        def get_object(self, **kwargs):
+            return {"Body": Body(self.objects[kwargs["Key"]])}
+
+    storage = DurableStorage()
+    fake = FakeR2()
+    storage._r2_client = fake
+
+    storage.put_bytes("workspace/default/sources/a.txt", b"hello", content_type="text/plain")
+
+    assert storage.get_bytes("workspace/default/sources/a.txt") == b"hello"
+    assert fake.put_calls[0]["Metadata"]["sha256"]

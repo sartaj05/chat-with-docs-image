@@ -51,6 +51,10 @@ When PostgreSQL storage is enabled, set `VECTOR_DIMENSIONS` consistently for the
 
 Use `python healthcheck.py` to verify PostgreSQL/pgvector, R2, Redis, and required Gemini configuration. Run `python lifecycle_cleanup.py --dry-run` before scheduling `python lifecycle_cleanup.py` as a daily production maintenance task.
 
+For a deployed HTTP smoke test, run `python deployment_smoke_test.py --url https://your-app.example.com`. For strict staging validation of PostgreSQL, pgvector, R2, Redis, Gemini, and OIDC, configure the production environment and run `python staging_validation.py`.
+
+Local mode also supports document version history, duplicate upload detection, saved searches, source bookmarks, persistent comparison history, and ZIP backup verification.
+
 External integration tests are opt-in: set `RUN_EXTERNAL_TESTS=1` with `GOOGLE_API_KEY` for Gemini, or set `RUN_OLLAMA_TESTS=1` with a running local Ollama service. Plain `pytest` skips these network-dependent tests.
 
 PDF extraction uses the maintained `pypdf` package.

@@ -67,6 +67,20 @@ from rag_quality import (
     validate_citations,
 )
 from production_controls import QuotaConfig, QuotaExceeded, format_quota_usage
+from workspace_features import (
+    append_collection_version,
+    duplicate_uploads,
+    list_collection_versions,
+    read_json,
+    remove_record,
+    restore_collection_version,
+    save_comparison,
+    sha256_bytes,
+    upsert_bookmark,
+    upsert_named_search,
+    verify_backup,
+    write_json,
+)
 
 load_dotenv()
 initialize_observability("web")
@@ -104,6 +118,10 @@ DOCUMENTS_JSON = "documents.json"
 FILE_METADATA_JSON = "file_metadata.json"
 CHAT_HISTORY_JSON = "chat_history.json"
 ANSWER_FEEDBACK_JSON = "answer_feedback.json"
+VERSIONS_JSON = "versions.json"
+COMPARISONS_JSON = "comparisons.json"
+SAVED_SEARCHES_JSON = "saved_searches.json"
+BOOKMARKS_JSON = "bookmarks.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -175,7 +193,13 @@ SESSION_TTL_SECONDS = read_positive_int_env("SESSION_TTL_SECONDS", 8 * 60 * 60)
 LOGIN_MAX_ATTEMPTS = read_positive_int_env("LOGIN_MAX_ATTEMPTS", 5)
 LOGIN_LOCKOUT_SECONDS = read_positive_int_env("LOGIN_LOCKOUT_SECONDS", 15 * 60)
 ALLOW_LOCAL_AUTH = os.getenv("ALLOW_LOCAL_AUTH", "1").strip().lower() not in {"0", "false", "no"}
-SAFE_COLLECTION_FILES = {DOCUMENTS_JSON, FILE_METADATA_JSON, CHAT_HISTORY_JSON}
+SAFE_COLLECTION_FILES = {
+    DOCUMENTS_JSON,
+    FILE_METADATA_JSON,
+    CHAT_HISTORY_JSON,
+    VERSIONS_JSON,
+    COMPARISONS_JSON,
+}
 IGNORED_COLLECTION_FILES = {"index.faiss", "index.pkl"}
 
 ROLE_PERMISSIONS = {
@@ -1436,6 +1460,22 @@ def get_file_metadata_path(collection_name: str) -> str:
     return os.path.join(get_collection_path(collection_name), FILE_METADATA_JSON)
 
 
+def get_collection_versions_path(collection_name: str) -> str:
+    return os.path.join(get_collection_path(collection_name), VERSIONS_JSON)
+
+
+def get_comparisons_path(collection_name: str) -> str:
+    return os.path.join(get_collection_path(collection_name), COMPARISONS_JSON)
+
+
+def get_saved_searches_path() -> str:
+    return os.path.join(get_workspace_root(), SAVED_SEARCHES_JSON)
+
+
+def get_bookmarks_path() -> str:
+    return os.path.join(get_workspace_root(), BOOKMARKS_JSON)
+
+
 def collection_exists(collection_name: str) -> bool:
     return os.path.exists(get_collection_path(collection_name))
 
@@ -1902,20 +1942,29 @@ def save_documents_json(
     collection_name: str,
     documents: List[LCDocument],
     embeddings: Optional[Iterable[Optional[Sequence[float]]]] = None,
+    record_version: bool = True,
+    version_reason: str = "index",
 ):
     path = get_collection_path(collection_name)
     os.makedirs(path, exist_ok=True)
+    raw_documents = serialize_documents(documents)
     with open(get_documents_json_path(collection_name), "w", encoding="utf-8") as file:
-        json.dump(serialize_documents(documents), file, ensure_ascii=False, indent=2)
+        json.dump(raw_documents, file, ensure_ascii=False, indent=2)
     try:
         durable_storage.save_documents(
             get_storage_workspace_id(),
             collection_name,
-            serialize_documents(documents),
+            raw_documents,
             embeddings=embeddings,
         )
     except DurableStorageError as error:
         st.warning(f"Durable document storage unavailable; local documents were saved: {error}")
+    if record_version:
+        append_collection_version(
+            get_collection_versions_path(collection_name),
+            raw_documents,
+            reason=version_reason,
+        )
 
 
 def load_documents_json(collection_name: str) -> List[LCDocument]:
@@ -1961,6 +2010,27 @@ def save_file_metadata(collection_name: str, metadata: Dict):
         durable_storage.save_file_metadata(get_storage_workspace_id(), collection_name, metadata)
     except DurableStorageError as error:
         st.warning(f"Durable metadata storage unavailable; local metadata was saved: {error}")
+
+
+def uploaded_file_sha256(uploaded_file) -> str:
+    return sha256_bytes(uploaded_file.getvalue())
+
+
+def find_duplicate_uploaded_files(collection_name: str, uploaded_files) -> Dict[str, str]:
+    incoming = {
+        uploaded_file.name: uploaded_file_sha256(uploaded_file)
+        for uploaded_file in uploaded_files or []
+    }
+    return duplicate_uploads(load_file_metadata(collection_name), incoming)
+
+
+def remember_uploaded_file_hashes(collection_name: str, uploaded_files) -> None:
+    registry = load_file_metadata(collection_name)
+    for uploaded_file in uploaded_files or []:
+        item = registry.setdefault(uploaded_file.name, {})
+        item["sha256"] = uploaded_file_sha256(uploaded_file)
+        item["size_bytes"] = int(getattr(uploaded_file, "size", 0) or 0)
+    save_file_metadata(collection_name, registry)
 
 
 def get_collection_files(collection_name: str) -> List[Dict]:
@@ -2392,7 +2462,11 @@ def extract_documents_from_pptx(pptx_docs, deadline: float = None) -> List[LCDoc
     return documents
 
 
-def create_faiss_vector_store(collection_name: str, documents: List[LCDocument]):
+def create_faiss_vector_store(
+    collection_name: str,
+    documents: List[LCDocument],
+    version_reason: str = "index",
+):
     try:
         collection_path = get_collection_index_path(collection_name)
         os.makedirs(collection_path, exist_ok=True)
@@ -2403,7 +2477,12 @@ def create_faiss_vector_store(collection_name: str, documents: List[LCDocument])
                 embeddings = vector_store.index.reconstruct_n(0, len(documents)).tolist()
             except Exception:
                 embeddings = None
-        save_documents_json(collection_name, documents, embeddings=embeddings)
+        save_documents_json(
+            collection_name,
+            documents,
+            embeddings=embeddings,
+            version_reason=version_reason,
+        )
         return vector_store
     except Exception as e:
         st.error(f"Error creating FAISS vector store: {e}")
@@ -2707,6 +2786,16 @@ def show_sources(
         query=query,
         title=title
     )
+    for index, document in enumerate(docs, start=1):
+        metadata = document.metadata or {}
+        label = build_source_label(metadata)
+        if st.button(
+            f"🔖 Bookmark source {index}: {label}",
+            key=f"bookmark_source_{feedback_response_id({'collection_name': metadata.get('collection', DEFAULT_COLLECTION), 'question': label, 'answer': document.page_content})}_{index}",
+            use_container_width=True,
+        ):
+            bookmark_source(metadata.get("collection", DEFAULT_COLLECTION), document)
+            st.success("Source bookmarked.")
 
 
 
@@ -3453,7 +3542,153 @@ def render_file_manager(collection_name: str):
             st.divider()
 
 
+def restore_saved_collection_version(collection_name: str, version_id: str) -> bool:
+    raw_documents = restore_collection_version(get_collection_versions_path(collection_name), version_id)
+    if not raw_documents:
+        return False
+    documents = deserialize_documents(raw_documents)
+    return create_faiss_vector_store(
+        collection_name,
+        documents,
+        version_reason="restore",
+    ) is not None
+
+
+def render_version_history(collection_name: str, can_edit: bool) -> None:
+    versions = list_collection_versions(get_collection_versions_path(collection_name))
+    with st.expander("🕘 Document version history", expanded=False):
+        if not versions:
+            st.caption("No indexed versions yet.")
+            return
+        st.caption("Each successful indexing run is saved locally and can be restored.")
+        for version in reversed(versions[-10:]):
+            label = (
+                f"Version {version.get('version_number', '?')} · "
+                f"{version.get('created_at', 'unknown time')} · "
+                f"{version.get('reason', 'index')} · "
+                f"{version.get('document_count', 0)} chunks"
+            )
+            st.markdown(label)
+            if st.button(
+                f"Restore version {version.get('version_number', '?')}",
+                key=f"restore_version_{collection_name}_{version.get('version_id')}",
+                disabled=not can_edit,
+            ):
+                try:
+                    if restore_saved_collection_version(collection_name, version["version_id"]):
+                        st.success("Version restored and reindexed.")
+                        st.rerun()
+                    st.error("The selected version could not be restored.")
+                except Exception as error:
+                    st.error(f"Version restore failed: {error}")
+
+
+def load_saved_searches() -> List[Dict[str, Any]]:
+    records = read_json(get_saved_searches_path(), [])
+    return records if isinstance(records, list) else []
+
+
+def load_bookmarks() -> List[Dict[str, Any]]:
+    records = read_json(get_bookmarks_path(), [])
+    return records if isinstance(records, list) else []
+
+
+def render_saved_searches(collection_name: str, search_mode: str, filters: Dict[str, Any]) -> None:
+    with st.expander("💾 Saved searches", expanded=False):
+        name = st.text_input("Saved search name", key="saved_search_name")
+        query = st.text_input(
+            "Search query",
+            value=st.session_state.get("saved_search_query", ""),
+            key="saved_search_query",
+        )
+        if st.button("Save current search", key="save_current_search", use_container_width=True):
+            try:
+                upsert_named_search(
+                    get_saved_searches_path(),
+                    name,
+                    query,
+                    filters,
+                    collection_name,
+                    search_mode,
+                )
+                st.success("Search saved.")
+                st.rerun()
+            except ValueError as error:
+                st.warning(str(error))
+
+        searches = load_saved_searches()
+        if not searches:
+            st.caption("Save a query and its filters for reuse.")
+            return
+        selected_id = st.selectbox(
+            "Saved search",
+            options=[item.get("search_id") for item in searches],
+            format_func=lambda value: next(
+                (item.get("name", value) for item in searches if item.get("search_id") == value),
+                value,
+            ),
+            key="selected_saved_search",
+        )
+        selected = next((item for item in searches if item.get("search_id") == selected_id), None)
+        if selected:
+            st.caption(f"Query: {selected.get('query', '') or '(no query saved)'}")
+            if st.button("Load saved filters", key="load_saved_search", use_container_width=True):
+                st.session_state["pending_saved_search"] = selected
+                st.rerun()
+            if st.button("Delete saved search", key="delete_saved_search", use_container_width=True):
+                remove_record(get_saved_searches_path(), selected_id, "search_id")
+                st.rerun()
+
+
+def render_bookmarks() -> None:
+    bookmarks = load_bookmarks()
+    with st.expander("🔖 Bookmarked sources", expanded=False):
+        if not bookmarks:
+            st.caption("Bookmark a source from an answer or summary.")
+            return
+        for bookmark in bookmarks:
+            label = bookmark.get("label") or bookmark.get("file_name", "Source")
+            st.markdown(
+                f"**{label}** · {bookmark.get('collection_name', DEFAULT_COLLECTION)}"
+            )
+            if bookmark.get("page") is not None:
+                st.caption(f"Page {bookmark['page']} · Chunk {bookmark.get('chunk', '')}")
+            if st.button(
+                "Remove bookmark",
+                key=f"remove_bookmark_{bookmark.get('bookmark_id')}",
+                use_container_width=True,
+            ):
+                remove_record(get_bookmarks_path(), bookmark.get("bookmark_id", ""), "bookmark_id")
+                st.rerun()
+
+
+def bookmark_source(collection_name: str, document: LCDocument) -> Dict[str, Any]:
+    metadata = document.metadata or {}
+    return upsert_bookmark(
+        get_bookmarks_path(),
+        {
+            "collection_name": metadata.get("collection", collection_name),
+            "file_name": metadata.get("file_name", "Unknown file"),
+            "file_type": metadata.get("file_type", "Unknown"),
+            "page": metadata.get("page"),
+            "chunk": metadata.get("chunk"),
+            "label": build_source_label(metadata),
+            "preview": document.page_content[:500],
+        },
+    )
+
+
 def render_search_filters():
+    pending = st.session_state.pop("pending_saved_search", None)
+    if pending:
+        saved_filters = pending.get("filters", {}) or {}
+        st.session_state["filter_file_type"] = saved_filters.get("file_type", "All file types")
+        st.session_state["filter_filename"] = saved_filters.get("filename", "")
+        st.session_state["filter_page"] = saved_filters.get("page") or 0
+        st.session_state["filter_category"] = saved_filters.get("category", "All categories")
+        st.session_state["filter_tag"] = saved_filters.get("tag", "")
+        st.session_state["filter_min_score"] = saved_filters.get("min_score", 0.0)
+        st.session_state["saved_search_query"] = pending.get("query", "")
     file_types = [
         "All file types", "PDF", "Scanned PDF OCR", "Image OCR", "DOCX",
         "TXT", "CSV", "XLSX", "PPTX"
@@ -3539,16 +3774,30 @@ def render_document_comparison():
                     else:
                         diff_text = build_document_diff(old_text, new_text)
                         st.markdown("### AI Change Summary")
+                        comparison_summary = ""
                         try:
-                            st.write(generate_comparison_report(
+                            comparison_summary = generate_comparison_report(
                                 old_file.name,
                                 new_file.name,
                                 old_text,
                                 new_text,
                                 diff_text
-                            ))
+                            )
+                            st.write(comparison_summary)
                         except Exception as error:
                             st.error(f"AI comparison failed: {error}")
+                        save_comparison(
+                            get_comparisons_path(st.session_state.get("active_collection", DEFAULT_COLLECTION)),
+                            {
+                                "old_name": old_file.name,
+                                "new_name": new_file.name,
+                                "old_sha256": sha256_bytes(old_file.getvalue()),
+                                "new_sha256": sha256_bytes(new_file.getvalue()),
+                                "diff_text": diff_text[:30000],
+                                "summary": comparison_summary[:12000],
+                            },
+                        )
+                        st.success("Comparison saved to history.")
                         st.markdown("### Detailed Text Diff")
                         st.code(diff_text or "No text changes detected.", language="diff")
 
@@ -3592,6 +3841,23 @@ def render_document_comparison():
                                     st.warning("This page exists in only one document.")
                                 else:
                                     st.image(difference_image, use_container_width=True)
+
+def render_comparison_history(collection_name: str) -> None:
+    comparisons = read_json(get_comparisons_path(collection_name), [])
+    with st.expander("🧾 Saved document comparisons", expanded=False):
+        if not isinstance(comparisons, list) or not comparisons:
+            st.caption("No saved comparisons for this collection yet.")
+            return
+        for comparison in reversed(comparisons[-10:]):
+            st.markdown(
+                f"**{comparison.get('old_name', 'Original')} → {comparison.get('new_name', 'Updated')}**  "
+                f"· {comparison.get('created_at', 'unknown time')}"
+            )
+            with st.expander("View saved diff", expanded=False):
+                if comparison.get("summary"):
+                    st.markdown(comparison["summary"])
+                st.code(comparison.get("diff_text", "No text changes detected."), language="diff")
+
 
 def get_file_type_counts(uploaded_files):
     counts = {"PDF": 0, "Image": 0, "DOCX": 0, "TXT": 0, "CSV": 0, "XLSX": 0, "PPTX": 0}
@@ -3709,6 +3975,8 @@ def main():
         active_collection = st.session_state.active_collection
 
         search_mode = st.radio("Search mode", options=[SEARCH_CURRENT_COLLECTION, SEARCH_ALL_COLLECTIONS], horizontal=False)
+        render_saved_searches(active_collection, search_mode, active_filters)
+        render_bookmarks()
 
         st.markdown(
             f"""
@@ -3738,6 +4006,11 @@ def main():
             st.session_state.selected_export_path = export_selected_collection(active_collection)
         selected_export_path = st.session_state.get("selected_export_path")
         if selected_export_path and os.path.exists(selected_export_path):
+            selected_backup_status = verify_backup(selected_export_path)
+            if selected_backup_status["valid"]:
+                st.caption(f"Backup verified · {selected_backup_status['file_count']} files")
+            else:
+                st.error("Backup verification failed. Do not rely on this export.")
             st.download_button(
                 label="⬇️ Export Selected Collection",
                 data=read_file_as_bytes(selected_export_path),
@@ -3750,6 +4023,11 @@ def main():
             st.session_state.all_export_path = export_all_collections()
         all_export_path = st.session_state.get("all_export_path")
         if all_export_path and os.path.exists(all_export_path):
+            all_backup_status = verify_backup(all_export_path)
+            if all_backup_status["valid"]:
+                st.caption(f"Backup verified · {all_backup_status['file_count']} files")
+            else:
+                st.error("Backup verification failed. Do not rely on this export.")
             st.download_button(
                 label="⬇️ Export All Collections",
                 data=read_file_as_bytes(all_export_path),
@@ -3861,6 +4139,8 @@ def main():
             st.markdown("""<div class="status-box">ℹ️ No searchable index for active collection. Upload and process files first.</div>""", unsafe_allow_html=True)
 
         render_file_manager(active_collection)
+        render_version_history(active_collection, can_edit)
+        render_comparison_history(active_collection)
 
         if search_mode == SEARCH_ALL_COLLECTIONS:
             stats = build_collection_summary()
@@ -3892,6 +4172,21 @@ def main():
                 for error in upload_errors:
                     st.error(error)
                 return
+
+            if not queue_enabled():
+                duplicates = find_duplicate_uploaded_files(active_collection, selected_uploaded_files)
+                if duplicates:
+                    for incoming_name, existing_name in duplicates.items():
+                        st.warning(
+                            f"Duplicate upload skipped: {incoming_name} matches the already indexed file {existing_name}."
+                        )
+                    selected_uploaded_files = [
+                        uploaded_file
+                        for uploaded_file in selected_uploaded_files
+                        if uploaded_file.name not in duplicates
+                    ]
+                    if not selected_uploaded_files:
+                        return
 
             if durable_storage.postgres_read_enabled:
                 try:
@@ -4029,6 +4324,7 @@ def main():
                     vector_store = create_faiss_vector_store(active_collection, documents)
 
                     if vector_store:
+                        remember_uploaded_file_hashes(active_collection, selected_uploaded_files)
                         progress_bar.progress(100)
                         status_area.success(f"Collection '{active_collection}' updated with {len(documents)} chunks. Hybrid search is ready.")
                     else:

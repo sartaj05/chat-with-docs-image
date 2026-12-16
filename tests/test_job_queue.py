@@ -1,6 +1,7 @@
 import pytest
 
 from job_queue import get_job_status, queue_enabled, retry_document_processing
+from healthcheck import run_health_checks
 
 
 def test_queue_is_disabled_without_redis(monkeypatch):
@@ -15,3 +16,15 @@ def test_retry_requires_redis(monkeypatch):
 
     with pytest.raises(RuntimeError, match="REDIS_URL"):
         retry_document_processing("missing-job")
+
+
+def test_worker_readiness_stays_strict_without_queue(monkeypatch):
+    monkeypatch.setenv("DURABLE_STORAGE_MODE", "postgres")
+    monkeypatch.setenv("ALLOW_DEGRADED_STARTUP", "true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+    report = run_health_checks(require_queue=True)
+
+    assert report["ready"] is False
+    assert report["degraded"] is False

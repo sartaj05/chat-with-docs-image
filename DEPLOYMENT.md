@@ -174,6 +174,22 @@ Run the real cleanup daily using the included Render cron service or an equivale
 
 ## Deployment smoke test
 
+The repeatable HTTP portion can be run from a release machine:
+
+```bash
+python deployment_smoke_test.py --url https://YOUR_APP_URL
+```
+
+For a strict staging dependency check, use `DURABLE_STORAGE_MODE=postgres` or
+`dual-write` and run:
+
+```bash
+python staging_validation.py
+```
+
+This command does not enable degraded startup and exits non-zero until PostgreSQL/pgvector,
+R2, Redis, Gemini, and OIDC are all configured and reachable.
+
 Run this test with a small sample PDF or image after every deployment:
 
 1. Open the deployed URL.
