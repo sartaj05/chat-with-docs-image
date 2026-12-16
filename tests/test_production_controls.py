@@ -1,6 +1,6 @@
 import pytest
 
-from healthcheck import run_health_checks
+from healthcheck import production_configuration_gaps, run_health_checks
 from production_controls import QuotaConfig, QuotaExceeded, quota_violations, raise_for_quota
 
 
@@ -54,8 +54,35 @@ def test_local_health_check_skips_production_dependencies(monkeypatch):
     assert report["checks"]["oidc"]["status"] == "skipped"
 
 
+def test_missing_production_services_can_use_degraded_startup(monkeypatch):
+    monkeypatch.setenv("DURABLE_STORAGE_MODE", "postgres")
+    monkeypatch.setenv("ALLOW_DEGRADED_STARTUP", "true")
+    monkeypatch.setenv("REQUIRE_R2", "true")
+    monkeypatch.setenv("REQUIRE_REDIS", "true")
+    monkeypatch.setenv("REQUIRE_GEMINI", "true")
+    monkeypatch.setenv("REQUIRE_OIDC", "true")
+    for name in (
+        "DATABASE_URL",
+        "R2_ENDPOINT_URL",
+        "R2_BUCKET_NAME",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "REDIS_URL",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    report = run_health_checks()
+
+    assert report["ready"] is True
+    assert report["degraded"] is True
+    assert set(report["checks"]) == {"oidc", "postgres", "r2", "redis", "gemini"}
+    assert len(production_configuration_gaps()) == 5
+
+
 def test_required_oidc_health_check_fails_without_secrets(monkeypatch, tmp_path):
     monkeypatch.setenv("DURABLE_STORAGE_MODE", "local")
+    monkeypatch.setenv("ALLOW_DEGRADED_STARTUP", "false")
     monkeypatch.setenv("REQUIRE_OIDC", "true")
     monkeypatch.setenv("STREAMLIT_AUTH_SECRETS_FILE", str(tmp_path / "missing.toml"))
 

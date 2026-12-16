@@ -43,6 +43,29 @@ def _skipped(message: str) -> Dict[str, Any]:
     return {"status": "skipped", "required": False, "latency_ms": 0.0, "message": message}
 
 
+def allow_degraded_startup(storage: Optional[DurableStorage] = None) -> bool:
+    """Return whether the web app may run with local/basic fallbacks."""
+    storage = storage or DurableStorage()
+    return _flag("ALLOW_DEGRADED_STARTUP", default=storage.mode == "local")
+
+
+def production_configuration_gaps(storage: Optional[DurableStorage] = None) -> list[str]:
+    """Describe missing optional production integrations without connecting to them."""
+    storage = storage or DurableStorage()
+    gaps: list[str] = []
+    if not storage.database_url:
+        gaps.append("PostgreSQL + pgvector (DATABASE_URL)")
+    if not storage.r2_enabled:
+        gaps.append("Cloudflare R2 (R2_* settings)")
+    if not os.getenv("REDIS_URL", "").strip():
+        gaps.append("Redis queue (REDIS_URL)")
+    if not os.getenv("GOOGLE_API_KEY", "").strip():
+        gaps.append("Gemini API key (GOOGLE_API_KEY)")
+    if _load_oidc_auth_config().get("error"):
+        gaps.append("OIDC authentication (Streamlit secrets.toml)")
+    return gaps
+
+
 def _oidc_secrets_candidates() -> list[Path]:
     """Return likely Streamlit secrets locations without exposing their contents."""
     candidates: list[Path] = []
@@ -193,7 +216,12 @@ def run_health_checks(
         checks["gemini"] = _skipped("Gemini key check is disabled")
 
     required_failures = [name for name, result in checks.items() if result["required"] and result["status"] != "ok"]
-    return {"ready": not required_failures, "checks": checks}
+    degraded = bool(required_failures) and allow_degraded_startup(storage) and require_queue is None
+    return {
+        "ready": not required_failures or degraded,
+        "degraded": degraded,
+        "checks": checks,
+    }
 
 
 def main() -> int:

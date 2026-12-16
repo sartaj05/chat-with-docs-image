@@ -48,6 +48,7 @@ from dashboard_memory_suggestions import (
     render_suggested_questions
 )
 from durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
+from healthcheck import allow_degraded_startup, production_configuration_gaps
 from job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
 from observability import (
     capture_exception,
@@ -113,6 +114,8 @@ DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
 durable_storage = DurableStorage()
+ALLOW_DEGRADED_STARTUP = allow_degraded_startup(durable_storage)
+BASIC_MODE = bool(production_configuration_gaps(durable_storage)) and ALLOW_DEGRADED_STARTUP
 
 
 def record_model_usage_event(
@@ -726,6 +729,26 @@ def initialize_session_state():
         st.session_state.last_rag_result = None
     if "feedback_submitted" not in st.session_state:
         st.session_state.feedback_submitted = {}
+
+
+def render_startup_configuration_status() -> None:
+    """Keep the UI available while clearly showing missing production services."""
+    gaps = production_configuration_gaps(durable_storage)
+    if not gaps:
+        return
+
+    missing = ", ".join(gaps)
+    if BASIC_MODE:
+        st.warning(
+            "Basic/local mode is active, so the website will continue using local fallbacks. "
+            "For production durability and authentication, configure: " + missing
+        )
+    else:
+        st.warning(
+            "Production configuration is incomplete. The website is still running, but "
+            "some durable, queue, AI, or authentication features may be unavailable. "
+            "Configure: " + missing
+        )
 
 
 def hash_password(password: str, salt: bytes = None) -> str:
@@ -3595,6 +3618,7 @@ def main():
     st.set_page_config(page_title="Document Summary Assistant", page_icon="📄", layout="wide")
     initialize_session_state()
     apply_custom_css()
+    render_startup_configuration_status()
     if not render_auth_gate():
         return
     set_observability_context(
