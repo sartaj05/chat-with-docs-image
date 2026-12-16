@@ -15,6 +15,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Compile Python files
-        run: python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py migrate.py production_controls.py healthcheck.py lifecycle_cleanup.py worker.py workspace_features.py deployment_smoke_test.py staging_validation.py
+        run: python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py migrate.py production_controls.py healthcheck.py lifecycle_cleanup.py worker.py worker_tasks.py workspace_features.py security_controls.py deployment_smoke_test.py staging_validation.py r2_backup_restore_test.py queue_validation.py load_test.py rollback_verification.py monitoring_alerts.py launch_checklist.py
       - name: Run tests
         run: python -m pytest -q

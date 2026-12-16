@@ -1,0 +1,7 @@
+{
+  "error_rate_percent": 5,
+  "retrieval_p95_ms": 2000,
+  "queue_oldest_age_seconds": 300,
+  "health_failures": 0,
+  "monthly_cost_ratio": 0.8
+}

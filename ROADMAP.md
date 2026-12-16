@@ -43,6 +43,9 @@ Current limitations:
 - Local/basic mode now persists document versions, detects duplicate uploads,
   saves searches and source bookmarks, stores comparison history, and verifies
   generated ZIP backups.
+- Launch-hardening probes now cover R2 round trips, Redis worker success/failure,
+  bounded load testing, rollback URL verification, rate limiting, browser security
+  metadata, monitoring thresholds, and a public launch checklist.
 
 ## Phase 0: deployment completion
 
@@ -90,7 +93,7 @@ Exit criteria:
 
 Goal: remove production data from local SQLite, JSON, and FAISS files.
 
-Status: storage adapter, migration, and lifecycle phase implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, ordered SQL migrations, a fixed-dimension `pgvector` column and HNSW cosine index, PostgreSQL document metadata/vector/chat/audit tables, durable collection deletion, retention cleanup, R2 orphan cleanup, original-upload and export object storage hooks, local fallback behavior, and local ZIP backup verification. The remaining work is the production migration cutover, local-collection import tooling, and live backup/restore testing.
+Status: storage adapter, migration, and lifecycle phase implemented. The application now has optional PostgreSQL and Cloudflare R2 adapters, configurable `local`, `dual-write`, and `postgres` modes, ordered SQL migrations, a fixed-dimension `pgvector` column and HNSW cosine index, PostgreSQL document metadata/vector/chat/audit tables, durable workspace feature tables, durable collection deletion, retention cleanup, R2 orphan cleanup, original-upload and export object storage hooks, local fallback behavior, and local ZIP backup verification. The remaining work is the production migration cutover, live backup/restore testing, and live multi-instance validation.
 
 Code changes:
 
@@ -130,7 +133,7 @@ Exit criteria:
 
 Goal: move expensive OCR, extraction, embedding, and indexing out of Streamlit requests.
 
-Status: RQ queue integration, Render worker entrypoint, R2-backed staging, job progress, automatic retry configuration, manual retry UI, and strict staging preflight are implemented. Production validation still requires provisioning Render Key Value, running the worker against the deployed PostgreSQL/R2 services, and testing failure/retry behavior with representative documents.
+Status: RQ queue integration, Render worker entrypoint, R2-backed staging, job progress, automatic retry configuration, manual retry UI, strict staging preflight, and live-capable success/failure probes are implemented. Production validation still requires provisioning Render Key Value, running the worker against the deployed PostgreSQL/R2 services, and testing failure/retry behavior with representative documents.
 
 Code changes:
 
@@ -200,7 +203,8 @@ Goal: make the assistant useful for teams and repeated document workflows.
 
 Status: local/basic document version history with restore, duplicate upload detection,
 saved searches, source bookmarks, and persistent comparison history are implemented.
-Durable multi-instance synchronization for these records remains follow-up work.
+PostgreSQL synchronization for these records is implemented through migration 003;
+multi-instance production validation remains follow-up work.
 
 Code changes:
 

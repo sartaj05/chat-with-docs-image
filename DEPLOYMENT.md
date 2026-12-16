@@ -190,6 +190,16 @@ python staging_validation.py
 This command does not enable degraded startup and exits non-zero until PostgreSQL/pgvector,
 R2, Redis, Gemini, and OIDC are all configured and reachable.
 
+Before launch, run the R2 backup round trip and Redis worker probes:
+
+```bash
+python r2_backup_restore_test.py
+python queue_validation.py
+python load_test.py --url https://YOUR_APP_URL/_stcore/health --requests 1000 --workers 50
+```
+
+Use `rollback_verification.py` against the current and previous deployment URLs after every release.
+
 Run this test with a small sample PDF or image after every deployment:
 
 1. Open the deployed URL.
@@ -209,7 +219,7 @@ Run this test with a small sample PDF or image after every deployment:
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py migrate.py
+python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py migrate.py workspace_features.py security_controls.py deployment_smoke_test.py staging_validation.py r2_backup_restore_test.py queue_validation.py load_test.py rollback_verification.py monitoring_alerts.py launch_checklist.py
 python -m pytest -q
 ```
 

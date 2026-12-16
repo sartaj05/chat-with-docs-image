@@ -81,6 +81,7 @@ from workspace_features import (
     verify_backup,
     write_json,
 )
+from security_controls import SlidingWindowRateLimiter, security_metadata_html
 
 load_dotenv()
 initialize_observability("web")
@@ -193,6 +194,14 @@ SESSION_TTL_SECONDS = read_positive_int_env("SESSION_TTL_SECONDS", 8 * 60 * 60)
 LOGIN_MAX_ATTEMPTS = read_positive_int_env("LOGIN_MAX_ATTEMPTS", 5)
 LOGIN_LOCKOUT_SECONDS = read_positive_int_env("LOGIN_LOCKOUT_SECONDS", 15 * 60)
 ALLOW_LOCAL_AUTH = os.getenv("ALLOW_LOCAL_AUTH", "1").strip().lower() not in {"0", "false", "no"}
+AUTH_RATE_LIMITER = SlidingWindowRateLimiter(
+    read_positive_int_env("AUTH_RATE_LIMIT_PER_MINUTE", 10),
+    60,
+)
+PROCESS_RATE_LIMITER = SlidingWindowRateLimiter(
+    read_positive_int_env("PROCESS_RATE_LIMIT_PER_MINUTE", 6),
+    60,
+)
 SAFE_COLLECTION_FILES = {
     DOCUMENTS_JSON,
     FILE_METADATA_JSON,
@@ -773,6 +782,10 @@ def render_startup_configuration_status() -> None:
             "some durable, queue, AI, or authentication features may be unavailable. "
             "Configure: " + missing
         )
+
+
+def render_security_metadata() -> None:
+    st.markdown(security_metadata_html(), unsafe_allow_html=True)
 
 
 def hash_password(password: str, salt: bytes = None) -> str:
@@ -1362,26 +1375,30 @@ def render_auth_gate() -> bool:
         if submitted:
             users = load_users()
             clean_username = sanitize_collection_name(username)
-            remaining = login_lockout_remaining(clean_username) if clean_username in users else 0
-            if remaining:
-                st.error(f"Too many failed attempts. Try again in about {remaining // 60 + 1} minutes.")
-            elif clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
-                record_login_success(clean_username)
-                set_authenticated_user(
-                    clean_username,
-                    "local",
-                    subject=f"local:{clean_username}",
-                    email=clean_username,
-                    display_name=clean_username,
-                )
-                st.session_state.active_collection = DEFAULT_COLLECTION
-                st.rerun()
+            rate_limited = not AUTH_RATE_LIMITER.allow(f"login:{clean_username or 'anonymous'}")
+            if rate_limited:
+                st.error("Too many sign-in attempts. Please wait a minute and try again.")
             else:
-                lockout_remaining = record_login_failure(clean_username)
-                if lockout_remaining:
-                    st.error("Too many failed attempts. This account is temporarily locked.")
+                remaining = login_lockout_remaining(clean_username) if clean_username in users else 0
+                if remaining:
+                    st.error(f"Too many failed attempts. Try again in about {remaining // 60 + 1} minutes.")
+                elif clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
+                    record_login_success(clean_username)
+                    set_authenticated_user(
+                        clean_username,
+                        "local",
+                        subject=f"local:{clean_username}",
+                        email=clean_username,
+                        display_name=clean_username,
+                    )
+                    st.session_state.active_collection = DEFAULT_COLLECTION
+                    st.rerun()
                 else:
-                    st.error("Invalid username or password.")
+                    lockout_remaining = record_login_failure(clean_username)
+                    if lockout_remaining:
+                        st.error("Too many failed attempts. This account is temporarily locked.")
+                    else:
+                        st.error("Invalid username or password.")
 
     with register_tab:
         with st.form("register_form"):
@@ -1390,7 +1407,9 @@ def render_auth_gate() -> bool:
             confirm_password = st.text_input("Confirm password", type="password", key="register_confirm")
             submitted = st.form_submit_button("Create account", use_container_width=True)
         if submitted:
-            if new_password != confirm_password:
+            if not AUTH_RATE_LIMITER.allow(f"register:{sanitize_collection_name(new_username) or 'anonymous'}"):
+                st.error("Too many account creation attempts. Please wait a minute and try again.")
+            elif new_password != confirm_password:
                 st.error("Passwords do not match.")
             else:
                 success, message = register_user(new_username, new_password)
@@ -1960,11 +1979,19 @@ def save_documents_json(
     except DurableStorageError as error:
         st.warning(f"Durable document storage unavailable; local documents were saved: {error}")
     if record_version:
-        append_collection_version(
+        version = append_collection_version(
             get_collection_versions_path(collection_name),
             raw_documents,
             reason=version_reason,
         )
+        try:
+            durable_storage.save_document_version(
+                get_storage_workspace_id(),
+                collection_name,
+                version,
+            )
+        except DurableStorageError as error:
+            st.warning(f"Durable version history unavailable; local history was saved: {error}")
 
 
 def load_documents_json(collection_name: str) -> List[LCDocument]:
@@ -1981,6 +2008,19 @@ def load_documents_json(collection_name: str) -> List[LCDocument]:
     with open(json_path, "r", encoding="utf-8") as file:
         raw_documents = json.load(file)
     return deserialize_documents(raw_documents)
+
+
+def load_collection_versions(collection_name: str) -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            durable_versions = durable_storage.load_document_versions(
+                get_storage_workspace_id(), collection_name
+            )
+            if durable_versions:
+                return durable_versions
+        except DurableStorageError as error:
+            st.warning(f"Durable version history unavailable; using local history: {error}")
+    return list_collection_versions(get_collection_versions_path(collection_name))
 
 
 def load_file_metadata(collection_name: str) -> Dict:
@@ -3543,7 +3583,9 @@ def render_file_manager(collection_name: str):
 
 
 def restore_saved_collection_version(collection_name: str, version_id: str) -> bool:
-    raw_documents = restore_collection_version(get_collection_versions_path(collection_name), version_id)
+    version_records = load_collection_versions(collection_name)
+    selected = next((item for item in version_records if item.get("version_id") == version_id), None)
+    raw_documents = selected.get("documents") if selected else None
     if not raw_documents:
         return False
     documents = deserialize_documents(raw_documents)
@@ -3555,7 +3597,7 @@ def restore_saved_collection_version(collection_name: str, version_id: str) -> b
 
 
 def render_version_history(collection_name: str, can_edit: bool) -> None:
-    versions = list_collection_versions(get_collection_versions_path(collection_name))
+    versions = load_collection_versions(collection_name)
     with st.expander("🕘 Document version history", expanded=False):
         if not versions:
             st.caption("No indexed versions yet.")
@@ -3584,13 +3626,72 @@ def render_version_history(collection_name: str, can_edit: bool) -> None:
 
 
 def load_saved_searches() -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            durable_searches = durable_storage.load_saved_searches(
+                get_storage_workspace_id(),
+                st.session_state.get("authenticated_user", ""),
+            )
+            if durable_searches:
+                return durable_searches
+        except DurableStorageError as error:
+            st.warning(f"Durable saved searches unavailable; using local searches: {error}")
     records = read_json(get_saved_searches_path(), [])
     return records if isinstance(records, list) else []
 
 
+def save_named_search_record(
+    name: str,
+    query: str,
+    filters: Dict[str, Any],
+    collection_name: str,
+    search_mode: str,
+) -> Dict[str, Any]:
+    record = upsert_named_search(
+        get_saved_searches_path(),
+        name,
+        query,
+        filters,
+        collection_name,
+        search_mode,
+    )
+    try:
+        durable_storage.save_saved_search(
+            get_storage_workspace_id(),
+            st.session_state.get("authenticated_user", ""),
+            record,
+        )
+    except DurableStorageError as error:
+        st.warning(f"Durable saved search unavailable; local search was saved: {error}")
+    return record
+
+
+def delete_saved_search_record(search_id: str) -> None:
+    remove_record(get_saved_searches_path(), search_id, "search_id")
+    try:
+        durable_storage.delete_saved_search(get_storage_workspace_id(), search_id)
+    except DurableStorageError as error:
+        st.warning(f"Durable saved search deletion unavailable: {error}")
+
+
 def load_bookmarks() -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            durable_bookmarks = durable_storage.load_bookmarks(get_storage_workspace_id())
+            if durable_bookmarks:
+                return durable_bookmarks
+        except DurableStorageError as error:
+            st.warning(f"Durable bookmarks unavailable; using local bookmarks: {error}")
     records = read_json(get_bookmarks_path(), [])
     return records if isinstance(records, list) else []
+
+
+def delete_bookmark_record(bookmark_id: str) -> None:
+    remove_record(get_bookmarks_path(), bookmark_id, "bookmark_id")
+    try:
+        durable_storage.delete_bookmark(get_storage_workspace_id(), bookmark_id)
+    except DurableStorageError as error:
+        st.warning(f"Durable bookmark deletion unavailable: {error}")
 
 
 def render_saved_searches(collection_name: str, search_mode: str, filters: Dict[str, Any]) -> None:
@@ -3603,8 +3704,7 @@ def render_saved_searches(collection_name: str, search_mode: str, filters: Dict[
         )
         if st.button("Save current search", key="save_current_search", use_container_width=True):
             try:
-                upsert_named_search(
-                    get_saved_searches_path(),
+                save_named_search_record(
                     name,
                     query,
                     filters,
@@ -3636,7 +3736,7 @@ def render_saved_searches(collection_name: str, search_mode: str, filters: Dict[
                 st.session_state["pending_saved_search"] = selected
                 st.rerun()
             if st.button("Delete saved search", key="delete_saved_search", use_container_width=True):
-                remove_record(get_saved_searches_path(), selected_id, "search_id")
+                delete_saved_search_record(selected_id)
                 st.rerun()
 
 
@@ -3658,13 +3758,13 @@ def render_bookmarks() -> None:
                 key=f"remove_bookmark_{bookmark.get('bookmark_id')}",
                 use_container_width=True,
             ):
-                remove_record(get_bookmarks_path(), bookmark.get("bookmark_id", ""), "bookmark_id")
+                delete_bookmark_record(bookmark.get("bookmark_id", ""))
                 st.rerun()
 
 
 def bookmark_source(collection_name: str, document: LCDocument) -> Dict[str, Any]:
     metadata = document.metadata or {}
-    return upsert_bookmark(
+    record = upsert_bookmark(
         get_bookmarks_path(),
         {
             "collection_name": metadata.get("collection", collection_name),
@@ -3676,6 +3776,11 @@ def bookmark_source(collection_name: str, document: LCDocument) -> Dict[str, Any
             "preview": document.page_content[:500],
         },
     )
+    try:
+        durable_storage.save_bookmark(get_storage_workspace_id(), record)
+    except DurableStorageError as error:
+        st.warning(f"Durable bookmark unavailable; local bookmark was saved: {error}")
+    return record
 
 
 def render_search_filters():
@@ -3786,8 +3891,8 @@ def render_document_comparison():
                             st.write(comparison_summary)
                         except Exception as error:
                             st.error(f"AI comparison failed: {error}")
-                        save_comparison(
-                            get_comparisons_path(st.session_state.get("active_collection", DEFAULT_COLLECTION)),
+                        save_comparison_record(
+                            st.session_state.get("active_collection", DEFAULT_COLLECTION),
                             {
                                 "old_name": old_file.name,
                                 "new_name": new_file.name,
@@ -3842,8 +3947,31 @@ def render_document_comparison():
                                 else:
                                     st.image(difference_image, use_container_width=True)
 
-def render_comparison_history(collection_name: str) -> None:
+def save_comparison_record(collection_name: str, record: Dict[str, Any]) -> Dict[str, Any]:
+    saved = save_comparison(get_comparisons_path(collection_name), record)
+    try:
+        durable_storage.save_comparison(get_storage_workspace_id(), collection_name, saved)
+    except DurableStorageError as error:
+        st.warning(f"Durable comparison history unavailable; local history was saved: {error}")
+    return saved
+
+
+def load_comparison_records(collection_name: str) -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            durable_comparisons = durable_storage.load_comparisons(
+                get_storage_workspace_id(), collection_name
+            )
+            if durable_comparisons:
+                return durable_comparisons
+        except DurableStorageError as error:
+            st.warning(f"Durable comparison history unavailable; using local history: {error}")
     comparisons = read_json(get_comparisons_path(collection_name), [])
+    return comparisons if isinstance(comparisons, list) else []
+
+
+def render_comparison_history(collection_name: str) -> None:
+    comparisons = load_comparison_records(collection_name)
     with st.expander("🧾 Saved document comparisons", expanded=False):
         if not isinstance(comparisons, list) or not comparisons:
             st.caption("No saved comparisons for this collection yet.")
@@ -3884,6 +4012,7 @@ def main():
     st.set_page_config(page_title="Document Summary Assistant", page_icon="📄", layout="wide")
     initialize_session_state()
     apply_custom_css()
+    render_security_metadata()
     render_startup_configuration_status()
     if not render_auth_gate():
         return
@@ -4161,6 +4290,11 @@ def main():
         selected_files = st.multiselect("Choose which files to process into active collection", options=file_names, default=file_names)
 
         if process_button:
+            if not PROCESS_RATE_LIMITER.allow(
+                f"process:{st.session_state.get('authenticated_user', 'anonymous')}"
+            ):
+                st.error("Processing is being requested too often. Please wait a minute and try again.")
+                return
             selected_uploaded_files = [file for file in uploaded_files if file.name in selected_files]
 
             if not selected_uploaded_files:

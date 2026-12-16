@@ -19,6 +19,13 @@ class StoredUpload(io.BytesIO):
         self.size = len(data)
 
 
+def queue_health_probe(should_fail: bool = False) -> Dict[str, Any]:
+    """Small RQ probe used by staging to verify success and failure handling."""
+    if should_fail:
+        raise RuntimeError("Intentional queue health probe failure")
+    return {"status": "ok", "probe": "queue"}
+
+
 def _get_embedder(app_module, provider: str, embedding_model: str):
     if provider == app_module.AI_OLLAMA:
         if app_module.OllamaEmbeddings is None:

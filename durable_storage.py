@@ -485,6 +485,295 @@ class DurableStorage:
         except Exception as error:
             raise DurableStorageError(f"Could not load file metadata from PostgreSQL: {error}") from error
 
+    def save_document_version(
+        self,
+        workspace_id: str,
+        collection_name: str,
+        version: Dict[str, Any],
+    ) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_document_versions(
+                            version_id, workspace_id, collection_name, version_number,
+                            reason, document_count, files, documents
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                        ON CONFLICT (version_id) DO UPDATE SET
+                            reason = EXCLUDED.reason,
+                            document_count = EXCLUDED.document_count,
+                            files = EXCLUDED.files,
+                            documents = EXCLUDED.documents
+                        """,
+                        (
+                            version["version_id"],
+                            workspace_id,
+                            collection_name,
+                            int(version.get("version_number", 0)),
+                            version.get("reason", "index"),
+                            int(version.get("document_count", 0)),
+                            json.dumps(version.get("files", []), ensure_ascii=False),
+                            json.dumps(version.get("documents", []), ensure_ascii=False),
+                        ),
+                    )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save document version to PostgreSQL: {error}") from error
+
+    def load_document_versions(self, workspace_id: str, collection_name: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT version_id, version_number, reason, document_count,
+                               files, documents, created_at
+                        FROM app_document_versions
+                        WHERE workspace_id = %s AND collection_name = %s
+                        ORDER BY version_number
+                        """,
+                        (workspace_id, collection_name),
+                    )
+                    return [
+                        {
+                            "version_id": row["version_id"],
+                            "version_number": row["version_number"],
+                            "reason": row["reason"],
+                            "document_count": row["document_count"],
+                            "files": row["files"] or [],
+                            "documents": row["documents"] or [],
+                            "created_at": row["created_at"].isoformat() if row["created_at"] else "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load document versions from PostgreSQL: {error}") from error
+
+    def save_saved_search(self, workspace_id: str, username: str, record: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_saved_searches(
+                            search_id, workspace_id, username, name, query,
+                            filters, collection_name, search_mode
+                        ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                        ON CONFLICT (search_id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            query = EXCLUDED.query,
+                            filters = EXCLUDED.filters,
+                            collection_name = EXCLUDED.collection_name,
+                            search_mode = EXCLUDED.search_mode,
+                            updated_at = NOW()
+                        """,
+                        (
+                            record["search_id"],
+                            workspace_id,
+                            username,
+                            record.get("name", ""),
+                            record.get("query", ""),
+                            json.dumps(record.get("filters", {}), ensure_ascii=False),
+                            record.get("collection_name", ""),
+                            record.get("search_mode", ""),
+                        ),
+                    )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save saved search to PostgreSQL: {error}") from error
+
+    def load_saved_searches(self, workspace_id: str, username: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT search_id, name, query, filters, collection_name, search_mode, updated_at
+                        FROM app_saved_searches
+                        WHERE workspace_id = %s AND (username = %s OR username IS NULL)
+                        ORDER BY updated_at DESC
+                        """,
+                        (workspace_id, username),
+                    )
+                    return [
+                        {
+                            "search_id": row["search_id"],
+                            "name": row["name"],
+                            "query": row["query"],
+                            "filters": row["filters"] or {},
+                            "collection_name": row["collection_name"],
+                            "search_mode": row["search_mode"],
+                            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load saved searches from PostgreSQL: {error}") from error
+
+    def delete_saved_search(self, workspace_id: str, search_id: str) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM app_saved_searches WHERE workspace_id = %s AND search_id = %s",
+                    (workspace_id, search_id),
+                )
+
+    def save_bookmark(self, workspace_id: str, record: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_bookmarks(
+                            bookmark_id, workspace_id, collection_name, file_name,
+                            file_type, page, chunk, label, preview
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (bookmark_id) DO UPDATE SET
+                            label = EXCLUDED.label,
+                            preview = EXCLUDED.preview
+                        """,
+                        (
+                            record["bookmark_id"],
+                            workspace_id,
+                            record.get("collection_name", ""),
+                            record.get("file_name", ""),
+                            record.get("file_type", ""),
+                            str(record["page"]) if record.get("page") is not None else None,
+                            str(record["chunk"]) if record.get("chunk") is not None else None,
+                            record.get("label", ""),
+                            record.get("preview", ""),
+                        ),
+                    )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save bookmark to PostgreSQL: {error}") from error
+
+    def load_bookmarks(self, workspace_id: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT bookmark_id, collection_name, file_name, file_type,
+                               page, chunk, label, preview, created_at
+                        FROM app_bookmarks
+                        WHERE workspace_id = %s
+                        ORDER BY created_at DESC
+                        """,
+                        (workspace_id,),
+                    )
+                    return [
+                        {
+                            "bookmark_id": row["bookmark_id"],
+                            "collection_name": row["collection_name"],
+                            "file_name": row["file_name"],
+                            "file_type": row["file_type"],
+                            "page": row["page"],
+                            "chunk": row["chunk"],
+                            "label": row["label"],
+                            "preview": row["preview"],
+                            "created_at": row["created_at"].isoformat() if row["created_at"] else "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load bookmarks from PostgreSQL: {error}") from error
+
+    def delete_bookmark(self, workspace_id: str, bookmark_id: str) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM app_bookmarks WHERE workspace_id = %s AND bookmark_id = %s",
+                    (workspace_id, bookmark_id),
+                )
+
+    def save_comparison(self, workspace_id: str, collection_name: str, record: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_comparisons(
+                            comparison_id, workspace_id, collection_name, old_name,
+                            new_name, old_sha256, new_sha256, diff_text, summary
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (comparison_id) DO UPDATE SET
+                            diff_text = EXCLUDED.diff_text,
+                            summary = EXCLUDED.summary
+                        """,
+                        (
+                            record["comparison_id"],
+                            workspace_id,
+                            collection_name,
+                            record.get("old_name", ""),
+                            record.get("new_name", ""),
+                            record.get("old_sha256", ""),
+                            record.get("new_sha256", ""),
+                            record.get("diff_text", ""),
+                            record.get("summary", ""),
+                        ),
+                    )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save comparison to PostgreSQL: {error}") from error
+
+    def load_comparisons(self, workspace_id: str, collection_name: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT comparison_id, old_name, new_name, old_sha256,
+                               new_sha256, diff_text, summary, created_at
+                        FROM app_comparisons
+                        WHERE workspace_id = %s AND collection_name = %s
+                        ORDER BY created_at DESC
+                        """,
+                        (workspace_id, collection_name),
+                    )
+                    return [
+                        {
+                            "comparison_id": row["comparison_id"],
+                            "old_name": row["old_name"],
+                            "new_name": row["new_name"],
+                            "old_sha256": row["old_sha256"],
+                            "new_sha256": row["new_sha256"],
+                            "diff_text": row["diff_text"],
+                            "summary": row["summary"],
+                            "created_at": row["created_at"].isoformat() if row["created_at"] else "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load comparisons from PostgreSQL: {error}") from error
+
     def save_chat_history(self, workspace_id: str, collection_name: str, history: List[Dict[str, Any]]) -> None:
         if not self.postgres_enabled:
             return
@@ -1029,6 +1318,10 @@ class DurableStorage:
         client = self._get_r2_client()
         response = client.get_object(Bucket=self.r2_bucket_name, Key=object_key)
         return response["Body"].read()
+
+    def delete_object(self, object_key: str) -> None:
+        client = self._get_r2_client()
+        client.delete_object(Bucket=self.r2_bucket_name, Key=object_key)
 
     def _delete_r2_keys(self, object_keys: Iterable[str]) -> int:
         keys = [key for key in object_keys if key]

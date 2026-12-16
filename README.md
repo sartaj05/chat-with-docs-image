@@ -53,6 +53,8 @@ Use `python healthcheck.py` to verify PostgreSQL/pgvector, R2, Redis, and requir
 
 For a deployed HTTP smoke test, run `python deployment_smoke_test.py --url https://your-app.example.com`. For strict staging validation of PostgreSQL, pgvector, R2, Redis, Gemini, and OIDC, configure the production environment and run `python staging_validation.py`.
 
+Production hardening probes are available with `python r2_backup_restore_test.py`, `python queue_validation.py`, `python load_test.py --url https://your-app.example.com/_stcore/health`, and `python rollback_verification.py --current-url https://current.example.com --rollback-url https://previous.example.com`. Review [PUBLIC_LAUNCH_CHECKLIST.md](PUBLIC_LAUNCH_CHECKLIST.md) before launch.
+
 Local mode also supports document version history, duplicate upload detection, saved searches, source bookmarks, persistent comparison history, and ZIP backup verification.
 
 External integration tests are opt-in: set `RUN_EXTERNAL_TESTS=1` with `GOOGLE_API_KEY` for Gemini, or set `RUN_OLLAMA_TESTS=1` with a running local Ollama service. Plain `pytest` skips these network-dependent tests.

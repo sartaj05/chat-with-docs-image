@@ -52,6 +52,7 @@ def test_migration_files_are_ordered_and_parameterized():
     assert [path.name for path in migration_files] == [
         "001_initial_schema.sql",
         "002_fixed_vector_dimensions.sql",
+        "003_workspace_features.sql",
     ]
     assert "{{VECTOR_DIMENSIONS}}" in migration_files[0].read_text(encoding="utf-8")
 
