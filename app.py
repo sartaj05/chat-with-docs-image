@@ -2680,6 +2680,10 @@ def document_matches_filters(collection: str, doc: LCDocument, filters: Dict = N
     return True
 
 
+def normalize_search_query(query: str) -> str:
+    return " ".join(str(query or "").split())
+
+
 def hybrid_search_documents(
     collection_name: str,
     query: str,
@@ -2687,6 +2691,9 @@ def hybrid_search_documents(
     filters: Dict = None,
     use_reranker: bool = False
 ) -> List[LCDocument]:
+    query = normalize_search_query(query)
+    if not query:
+        return []
     candidate_k = max(k * 3, 24) if use_reranker else k
     vector_results = vector_search_documents(collection_name, query, k=candidate_k)
     keyword_results = bm25_keyword_search_documents(collection_name, query, k=candidate_k)
@@ -2763,6 +2770,9 @@ def search_documents(
 ):
     started = time.perf_counter()
     results = []
+    query = normalize_search_query(query)
+    if not query:
+        return results
     try:
         if search_mode == SEARCH_ALL_COLLECTIONS:
             results = search_all_collections(

@@ -187,6 +187,11 @@ def test_comparison_accepts_the_same_supported_formats_as_uploads():
     assert "bmp" in app.SUPPORTED_UPLOAD_TYPES
 
 
+def test_hybrid_search_normalizes_and_rejects_blank_queries():
+    assert app.normalize_search_query("  payment   terms ") == "payment terms"
+    assert app.hybrid_search_documents("missing", "   ") == []
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))
