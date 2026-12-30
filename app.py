@@ -126,6 +126,7 @@ from chat_with_docs.metadata_migrations import (
     normalize_saved_search_records,
     normalize_search_filters,
 )
+from chat_with_docs.system_settings import load_system_settings, save_system_settings
 from chat_with_docs.connector_scheduler import (
     get_sync_schedule,
     mark_sync_completed,
@@ -180,6 +181,7 @@ NOTIFICATIONS_JSON = "notifications.json"
 MODEL_USAGE_JSON = "model_usage.json"
 CONNECTOR_SYNC_STATE_JSON = "connector_sync_state.json"
 NOTIFICATION_PREFERENCES_JSON = "notification_preferences.json"
+SYSTEM_SETTINGS_JSON = "system_settings.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1310,6 +1312,68 @@ def render_audit_log_export() -> None:
             st.error(f"Audit export failed: {error}")
 
 
+def render_system_settings() -> None:
+    if not has_permission("manage_members"):
+        return
+    settings = get_runtime_system_settings()
+    with st.expander("Admin system settings", expanded=False):
+        ocr_threshold = st.number_input(
+            "OCR review threshold (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(settings.get("ocr_review_threshold", OCR_REVIEW_THRESHOLD)),
+            step=1.0,
+            key="system_ocr_review_threshold",
+        )
+        processing_timeout = st.number_input(
+            "Processing timeout (seconds)",
+            min_value=30,
+            max_value=3600,
+            value=int(settings.get("processing_timeout_seconds", PROCESSING_TIMEOUT_SECONDS)),
+            step=30,
+            key="system_processing_timeout",
+        )
+        share_default = st.number_input(
+            "Default share-link duration (minutes)",
+            min_value=5,
+            max_value=10080,
+            value=int(settings.get("share_default_minutes", 60)),
+            step=5,
+            key="system_share_default_minutes",
+        )
+        max_upload = st.number_input(
+            "Maximum upload size (MB)",
+            min_value=1,
+            max_value=500,
+            value=int(settings.get("max_upload_size_mb", 50)),
+            step=1,
+            key="system_max_upload_size_mb",
+        )
+        default_provider = st.selectbox(
+            "Default AI provider",
+            [AI_GEMINI, AI_OLLAMA],
+            index=0 if settings.get("default_ai_provider", AI_GEMINI) == AI_GEMINI else 1,
+            key="system_default_ai_provider",
+        )
+        if st.button("Save admin settings", key="save_admin_system_settings", use_container_width=True):
+            try:
+                saved = save_system_settings(
+                    get_system_settings_path(),
+                    {
+                        "ocr_review_threshold": ocr_threshold,
+                        "processing_timeout_seconds": processing_timeout,
+                        "share_default_minutes": share_default,
+                        "max_upload_size_mb": max_upload,
+                        "default_ai_provider": default_provider,
+                    },
+                )
+                st.session_state.ai_provider = saved["default_ai_provider"]
+                audit_event("system_settings_updated", details={"keys": list(saved.keys())})
+                st.success("Admin system settings saved. New processing runs will use the updated values.")
+            except ValueError as error:
+                st.error(str(error))
+
+
 def render_security_controls() -> None:
     role = get_user_role()
     st.caption(f"Access role: **{role}**")
@@ -2178,6 +2242,14 @@ def get_connector_sync_state_path() -> str:
 
 def get_notification_preferences_path() -> str:
     return os.path.join(APP_DATA_DIR, NOTIFICATION_PREFERENCES_JSON)
+
+
+def get_system_settings_path() -> str:
+    return os.path.join(APP_DATA_DIR, SYSTEM_SETTINGS_JSON)
+
+
+def get_runtime_system_settings() -> Dict[str, Any]:
+    return load_system_settings(get_system_settings_path())
 
 
 def notify_workspace(
@@ -3186,9 +3258,13 @@ def get_collection_files(collection_name: str) -> List[Dict]:
     return result
 
 
-def ocr_requires_review(confidence: Any, threshold: float = OCR_REVIEW_THRESHOLD) -> bool:
+def ocr_requires_review(confidence: Any, threshold: Optional[float] = None) -> bool:
     try:
-        return confidence is not None and float(confidence) < float(threshold)
+        effective_threshold = (
+            threshold if threshold is not None
+            else get_runtime_system_settings().get("ocr_review_threshold", OCR_REVIEW_THRESHOLD)
+        )
+        return confidence is not None and float(confidence) < float(effective_threshold)
     except (TypeError, ValueError):
         return False
 
@@ -3503,13 +3579,15 @@ def render_processing_job_status() -> None:
 
 
 def start_processing_deadline() -> float:
-    return time.monotonic() + PROCESSING_TIMEOUT_SECONDS
+    timeout_seconds = int(get_runtime_system_settings().get("processing_timeout_seconds", PROCESSING_TIMEOUT_SECONDS))
+    return time.monotonic() + timeout_seconds
 
 
 def check_processing_deadline(deadline: float):
     if deadline is not None and time.monotonic() > deadline:
+        timeout_seconds = int(get_runtime_system_settings().get("processing_timeout_seconds", PROCESSING_TIMEOUT_SECONDS))
         raise ProcessingLimitExceeded(
-            f"Document processing exceeded the {PROCESSING_TIMEOUT_SECONDS}-second limit."
+            f"Document processing exceeded the {timeout_seconds}-second limit."
         )
 
 
@@ -5580,7 +5658,12 @@ def render_search_filters():
 
 def render_ai_settings():
     with st.expander("⚙️ AI Provider & Ranking", expanded=False):
-        provider = st.radio("AI provider", [AI_GEMINI, AI_OLLAMA], key="provider_radio")
+        provider = st.radio(
+            "AI provider",
+            [AI_GEMINI, AI_OLLAMA],
+            index=0 if st.session_state.get("ai_provider", AI_GEMINI) == AI_GEMINI else 1,
+            key="provider_radio",
+        )
         st.session_state.ai_provider = provider
         provider_error = get_provider_configuration_error(provider)
         if provider_error:
@@ -5857,6 +5940,7 @@ def main():
         render_notification_center()
         render_workspace_activity_feed()
         render_account_security()
+        render_system_settings()
         render_backup_dashboard()
         render_connector_sync()
         render_security_controls()
