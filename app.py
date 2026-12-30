@@ -2649,6 +2649,8 @@ def remember_uploaded_file_hashes(collection_name: str, uploaded_files) -> None:
         item = registry.setdefault(uploaded_file.name, {})
         item["sha256"] = uploaded_file_sha256(uploaded_file)
         item["size_bytes"] = int(getattr(uploaded_file, "size", 0) or 0)
+        item["updated_at"] = utc_now_iso()
+        item["connector_provider"] = "local"
     save_file_metadata(collection_name, registry)
 
 
@@ -2665,7 +2667,9 @@ def get_collection_files(collection_name: str) -> List[Dict]:
                 "chunks": 0,
                 "preview": doc.page_content[:1800],
                 "ocr_confidence": doc.metadata.get("ocr_confidence"),
-                "ocr_table_rows": doc.metadata.get("ocr_table_rows", [])
+                "ocr_table_rows": doc.metadata.get("ocr_table_rows", []),
+                "connector_provider": doc.metadata.get("connector_provider", "local"),
+                "connector_updated_at": doc.metadata.get("connector_updated_at", ""),
             }
         files[file_name]["chunks"] += 1
     result = []
@@ -2673,6 +2677,9 @@ def get_collection_files(collection_name: str) -> List[Dict]:
         saved = registry.get(file_name, {})
         item["category"] = saved.get("category", "Uncategorized")
         item["tags"] = saved.get("tags", [])
+        item["size_bytes"] = int(saved.get("size_bytes", 0) or 0)
+        item["updated_at"] = saved.get("updated_at") or item.get("connector_updated_at", "")
+        item["connector_provider"] = saved.get("connector_provider") or item.get("connector_provider", "local")
         result.append(item)
     return result
 
@@ -3370,6 +3377,12 @@ def document_matches_filters(collection: str, doc: LCDocument, filters: Dict = N
     min_score = float(filters.get("min_score", 0.0) or 0.0)
     category = filters.get("category", "All categories")
     tag = filters.get("tag", "").strip().lower()
+    date_from = str(filters.get("date_from", "")).strip()
+    date_to = str(filters.get("date_to", "")).strip()
+    min_size_mb = float(filters.get("min_size_mb", 0.0) or 0.0)
+    max_size_mb = float(filters.get("max_size_mb", 0.0) or 0.0)
+    min_ocr_confidence = float(filters.get("min_ocr_confidence", 0.0) or 0.0)
+    connector_source = str(filters.get("connector_source", "All sources"))
 
     if file_type != "All file types" and metadata.get("file_type") != file_type:
         return False
@@ -3390,7 +3403,72 @@ def document_matches_filters(collection: str, doc: LCDocument, filters: Dict = N
         return False
     if tag and tag not in [str(item).lower() for item in file_meta.get("tags", [])]:
         return False
+    if connector_source != "All sources":
+        actual_source = str(
+            file_meta.get("connector_provider")
+            or metadata.get("connector_provider")
+            or "local"
+        ).lower()
+        expected_source = connector_source.lower()
+        if actual_source != expected_source:
+            return False
+
+    updated_at = str(
+        file_meta.get("updated_at")
+        or metadata.get("connector_updated_at")
+        or ""
+    ).strip()
+    if date_from or date_to:
+        if not updated_at:
+            return False
+        try:
+            updated_date = datetime.fromisoformat(updated_at.replace("Z", "+00:00")).date()
+            if date_from and updated_date < datetime.fromisoformat(date_from).date():
+                return False
+            if date_to and updated_date > datetime.fromisoformat(date_to).date():
+                return False
+        except ValueError:
+            return False
+
+    size_bytes = float(file_meta.get("size_bytes", 0) or 0)
+    if min_size_mb and size_bytes < min_size_mb * 1024 * 1024:
+        return False
+    if max_size_mb and size_bytes > max_size_mb * 1024 * 1024:
+        return False
+
+    ocr_confidence = metadata.get("ocr_confidence")
+    if min_ocr_confidence:
+        try:
+            if ocr_confidence is None or float(ocr_confidence) < min_ocr_confidence:
+                return False
+        except (TypeError, ValueError):
+            return False
     return True
+
+
+def sort_search_results(collection_name: str, documents: List[LCDocument], sort_order: str) -> List[LCDocument]:
+    if sort_order == "Relevance":
+        return sorted(documents, key=lambda doc: doc.metadata.get("final_score", 0), reverse=True)
+    if sort_order == "Filename A-Z":
+        return sorted(documents, key=lambda doc: str(doc.metadata.get("file_name", "")).casefold())
+    timestamps = []
+    for doc in documents:
+        file_name = doc.metadata.get("file_name", "")
+        file_meta = load_file_metadata(collection_name).get(file_name, {})
+        updated_at = str(
+            file_meta.get("updated_at")
+            or doc.metadata.get("connector_updated_at")
+            or ""
+        )
+        timestamps.append((doc, updated_at))
+    return [
+        item[0]
+        for item in sorted(
+            timestamps,
+            key=lambda item: item[1],
+            reverse=sort_order == "Newest first",
+        )
+    ]
 
 
 def normalize_search_query(query: str) -> str:
@@ -3434,7 +3512,8 @@ def hybrid_search_documents(
         doc.metadata["final_score"] = round(final_score, 4)
         if document_matches_filters(collection_name, doc, filters):
             ranked.append(doc)
-    ranked.sort(key=lambda doc: doc.metadata.get("final_score", 0), reverse=True)
+    sort_order = (filters or {}).get("sort_order", "Relevance")
+    ranked = sort_search_results(collection_name, ranked, sort_order)
     if use_reranker:
         return rerank_documents(query, ranked, k)
     return ranked[:k]
@@ -3467,7 +3546,18 @@ def search_all_collections(query: str, k: int = 10, filters: Dict = None, use_re
             ))
         except Exception as e:
             st.warning(f"Search skipped for {collection_name}: {e}")
-    all_results.sort(key=lambda doc: doc.metadata.get("final_score", 0), reverse=True)
+    sort_order = (filters or {}).get("sort_order", "Relevance")
+    if sort_order == "Relevance":
+        all_results.sort(key=lambda doc: doc.metadata.get("final_score", 0), reverse=True)
+    else:
+        grouped = {}
+        for doc in all_results:
+            grouped.setdefault(doc.metadata.get("collection", DEFAULT_COLLECTION), []).append(doc)
+        all_results = [
+            doc
+            for collection, docs in grouped.items()
+            for doc in sort_search_results(collection, docs, sort_order)
+        ]
     if use_reranker:
         return rerank_documents(query, all_results, k)
     return all_results[:k]
@@ -4797,6 +4887,13 @@ def render_search_filters():
         st.session_state["filter_category"] = saved_filters.get("category", "All categories")
         st.session_state["filter_tag"] = saved_filters.get("tag", "")
         st.session_state["filter_min_score"] = saved_filters.get("min_score", 0.0)
+        st.session_state["filter_date_from"] = saved_filters.get("date_from", "")
+        st.session_state["filter_date_to"] = saved_filters.get("date_to", "")
+        st.session_state["filter_min_size_mb"] = saved_filters.get("min_size_mb", 0.0)
+        st.session_state["filter_max_size_mb"] = saved_filters.get("max_size_mb", 0.0)
+        st.session_state["filter_min_ocr_confidence"] = saved_filters.get("min_ocr_confidence", 0.0)
+        st.session_state["filter_connector_source"] = saved_filters.get("connector_source", "All sources")
+        st.session_state["filter_sort_order"] = saved_filters.get("sort_order", "Relevance")
         st.session_state["saved_search_query"] = pending.get("query", "")
     file_types = [
         "All file types", "PDF", "Scanned PDF OCR", "Image OCR", "DOCX",
@@ -4809,13 +4906,43 @@ def render_search_filters():
         category = st.selectbox("Category", ["All categories"] + FILE_CATEGORIES, key="filter_category")
         tag = st.text_input("Exact tag", key="filter_tag")
         min_score = st.slider("Minimum relevance score", 0.0, 1.0, 0.0, 0.05, key="filter_min_score")
+        st.caption("Metadata filters")
+        date_from = st.text_input("Updated from (YYYY-MM-DD)", key="filter_date_from")
+        date_to = st.text_input("Updated to (YYYY-MM-DD)", key="filter_date_to")
+        min_size_mb = st.number_input("Minimum file size (MB; 0 = any)", min_value=0.0, step=0.1, key="filter_min_size_mb")
+        max_size_mb = st.number_input("Maximum file size (MB; 0 = any)", min_value=0.0, step=0.1, key="filter_max_size_mb")
+        min_ocr_confidence = st.slider(
+            "Minimum OCR confidence (0 = any)",
+            0.0,
+            100.0,
+            0.0,
+            1.0,
+            key="filter_min_ocr_confidence",
+        )
+        connector_source = st.selectbox(
+            "Connector source",
+            ["All sources", "local", "google_drive", "dropbox", "onedrive"],
+            key="filter_connector_source",
+        )
+        sort_order = st.selectbox(
+            "Sort results",
+            ["Relevance", "Newest first", "Oldest first", "Filename A-Z"],
+            key="filter_sort_order",
+        )
     filters = {
         "file_type": file_type,
         "filename": filename,
         "page": int(page) if page else None,
         "category": category,
         "tag": tag,
-        "min_score": min_score
+        "min_score": min_score,
+        "date_from": date_from,
+        "date_to": date_to,
+        "min_size_mb": min_size_mb,
+        "max_size_mb": max_size_mb,
+        "min_ocr_confidence": min_ocr_confidence,
+        "connector_source": connector_source,
+        "sort_order": sort_order,
     }
     st.session_state.search_filters = filters
     return filters
