@@ -6,6 +6,7 @@ from scripts.deployment_smoke_test import run_smoke_test
 from scripts.staging_validation import run_staging_validation
 from chat_with_docs.workspace_features import (
     append_collection_version,
+    compare_version_manifests,
     duplicate_uploads,
     list_collection_versions,
     read_json,
@@ -27,6 +28,28 @@ def test_version_history_records_and_restores_documents(tmp_path):
     assert version["document_count"] == 1
     assert list_collection_versions(path)[0]["files"][0]["content_sha256"]
     assert restore_collection_version(path, version["version_id"]) == documents
+
+
+def test_version_manifest_comparison_reports_added_changed_and_removed_files():
+    previous = [
+        {"file_name": "same.txt", "content_sha256": "a"},
+        {"file_name": "old.txt", "content_sha256": "b"},
+        {"file_name": "changed.txt", "content_sha256": "c"},
+    ]
+    current = [
+        {"file_name": "same.txt", "content_sha256": "a"},
+        {"file_name": "new.txt", "content_sha256": "d"},
+        {"file_name": "changed.txt", "content_sha256": "e"},
+    ]
+
+    result = compare_version_manifests(previous, current)
+
+    assert result == {
+        "added": ["new.txt"],
+        "removed": ["old.txt"],
+        "changed": ["changed.txt"],
+        "unchanged": ["same.txt"],
+    }
 
 
 def test_duplicate_uploads_uses_content_hashes():

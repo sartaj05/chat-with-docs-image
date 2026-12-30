@@ -104,6 +104,23 @@ def list_collection_versions(path: str | Path) -> List[Dict[str, Any]]:
     return versions if isinstance(versions, list) else []
 
 
+def compare_version_manifests(previous: List[Dict[str, Any]], current: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    previous_by_name = {item.get("file_name"): item for item in previous if item.get("file_name")}
+    current_by_name = {item.get("file_name"): item for item in current if item.get("file_name")}
+    return {
+        "added": sorted(set(current_by_name) - set(previous_by_name)),
+        "removed": sorted(set(previous_by_name) - set(current_by_name)),
+        "changed": sorted(
+            name for name in set(previous_by_name).intersection(current_by_name)
+            if previous_by_name[name].get("content_sha256") != current_by_name[name].get("content_sha256")
+        ),
+        "unchanged": sorted(
+            name for name in set(previous_by_name).intersection(current_by_name)
+            if previous_by_name[name].get("content_sha256") == current_by_name[name].get("content_sha256")
+        ),
+    }
+
+
 def restore_collection_version(path: str | Path, version_id: str) -> Optional[List[Dict[str, Any]]]:
     for version in list_collection_versions(path):
         if version.get("version_id") == version_id:

@@ -73,6 +73,7 @@ from chat_with_docs.workspace_features import (
     list_collection_versions,
     read_json,
     remove_record,
+    compare_version_manifests,
     restore_collection_version,
     save_comparison,
     sha256_bytes,
@@ -3935,6 +3936,24 @@ def render_version_history(collection_name: str, can_edit: bool) -> None:
                 f"{version.get('document_count', 0)} chunks"
             )
             st.markdown(label)
+            version_index = versions.index(version)
+            if version_index > 0:
+                changes = compare_version_manifests(
+                    versions[version_index - 1].get("files", []),
+                    version.get("files", []),
+                )
+                st.caption(
+                    "Changes from previous: "
+                    f"{len(changes['added'])} added · "
+                    f"{len(changes['changed'])} changed · "
+                    f"{len(changes['removed'])} removed · "
+                    f"{len(changes['unchanged'])} unchanged"
+                )
+                changed_files = changes["added"] + changes["changed"] + changes["removed"]
+                if changed_files:
+                    with st.expander("View changed files", expanded=False):
+                        for file_name in changed_files:
+                            st.write(file_name)
             if st.button(
                 f"Restore version {version.get('version_number', '?')}",
                 key=f"restore_version_{collection_name}_{version.get('version_id')}",
