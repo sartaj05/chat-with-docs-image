@@ -5,6 +5,7 @@ import shutil
 import zipfile
 import platform
 import io
+import csv
 import difflib
 import hashlib
 import secrets
@@ -988,15 +989,32 @@ def audit_event(action: str, username: str = None, target: str = "", details: Di
         pass
 
 
-def get_audit_events(username: str = None, limit: int = 50) -> List[Dict[str, Any]]:
+def query_audit_events(
+    actor: str = None,
+    date_from: str = "",
+    date_to: str = "",
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
     initialize_auth_database()
-    actor = username or st.session_state.get("authenticated_user")
+    clauses = []
+    parameters: List[Any] = []
+    if actor:
+        clauses.append("username = ?")
+        parameters.append(actor)
+    if date_from:
+        clauses.append("created_at >= ?")
+        parameters.append(f"{date_from}T00:00:00")
+    if date_to:
+        clauses.append("created_at <= ?")
+        parameters.append(f"{date_to}T23:59:59")
+    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     query = (
         "SELECT username, action, target, details, created_at FROM audit_events "
-        "WHERE username = ? ORDER BY id DESC LIMIT ?"
+        f"{where_clause} ORDER BY id DESC LIMIT ?"
     )
+    parameters.append(max(1, min(int(limit), 1000)))
     with sqlite3.connect(AUTH_DB) as connection:
-        rows = connection.execute(query, (actor, max(1, min(limit, 200)))).fetchall()
+        rows = connection.execute(query, parameters).fetchall()
     events = []
     for event_username, action, target, details, created_at in rows:
         try:
@@ -1011,6 +1029,41 @@ def get_audit_events(username: str = None, limit: int = 50) -> List[Dict[str, An
             "created_at": created_at,
         })
     return events
+
+
+def get_audit_events(username: str = None, limit: int = 50) -> List[Dict[str, Any]]:
+    return query_audit_events(
+        actor=username or st.session_state.get("authenticated_user"),
+        limit=limit,
+    )
+
+
+def export_audit_events(
+    actor: str = None,
+    date_from: str = "",
+    date_to: str = "",
+    output_format: str = "json",
+) -> Tuple[bytes, str, str]:
+    events = query_audit_events(actor=actor, date_from=date_from, date_to=date_to, limit=1000)
+    clean_format = str(output_format or "json").lower()
+    if clean_format == "csv":
+        output = io.StringIO()
+        writer = csv.DictWriter(
+            output,
+            fieldnames=["username", "action", "target", "details", "created_at"],
+        )
+        writer.writeheader()
+        for event in events:
+            writer.writerow({
+                **event,
+                "details": json.dumps(event.get("details", {}), ensure_ascii=False),
+            })
+        return output.getvalue().encode("utf-8"), "audit-log.csv", "text/csv"
+    return (
+        json.dumps(events, ensure_ascii=False, indent=2).encode("utf-8"),
+        "audit-log.json",
+        "application/json",
+    )
 
 
 def get_user_security(username: str) -> Dict[str, Any]:
@@ -1202,9 +1255,40 @@ def set_user_role(username: str, role: str, actor: str = None) -> Tuple[bool, st
     return True, f"Role updated to {role}."
 
 
+def render_audit_log_export() -> None:
+    if not has_permission("view_audit"):
+        return
+    with st.expander("Export audit log", expanded=False):
+        all_events = query_audit_events(limit=1000)
+        actors = sorted({str(item.get("username")) for item in all_events if item.get("username")})
+        actor_option = st.selectbox("Actor", ["All actors"] + actors, key="audit_export_actor")
+        date_from = st.text_input("From date (YYYY-MM-DD)", key="audit_export_date_from")
+        date_to = st.text_input("To date (YYYY-MM-DD)", key="audit_export_date_to")
+        output_format = st.selectbox("Format", ["JSON", "CSV"], key="audit_export_format")
+        try:
+            payload, file_name, mime = export_audit_events(
+                actor=None if actor_option == "All actors" else actor_option,
+                date_from=date_from,
+                date_to=date_to,
+                output_format=output_format.lower(),
+            )
+            st.download_button(
+                "Download filtered audit log",
+                data=payload,
+                file_name=file_name,
+                mime=mime,
+                key="download_audit_log",
+                use_container_width=True,
+            )
+            st.caption(f"{len(query_audit_events(actor=None if actor_option == 'All actors' else actor_option, date_from=date_from, date_to=date_to, limit=1000))} event(s) match the filters.")
+        except (ValueError, sqlite3.Error) as error:
+            st.error(f"Audit export failed: {error}")
+
+
 def render_security_controls() -> None:
     role = get_user_role()
     st.caption(f"Access role: **{role}**")
+    render_audit_log_export()
     if not has_permission("manage_members"):
         return
     with st.expander("Security & access", expanded=False):
