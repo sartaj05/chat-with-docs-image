@@ -50,6 +50,7 @@ from chat_with_docs.dashboard_memory_suggestions import (
 from chat_with_docs.durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
 from chat_with_docs.healthcheck import allow_degraded_startup, production_configuration_gaps
 from chat_with_docs.job_queue import cancel_document_processing, enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
+from chat_with_docs.connectors import sync_connector_manifest
 from chat_with_docs.observability import (
     capture_exception,
     extract_usage_metadata,
@@ -1273,6 +1274,40 @@ def render_backup_dashboard() -> None:
                 st.success(f"Verified: {label} · {report.get('file_count', 0)} files")
             else:
                 st.error(f"Verification failed: {label} · {report.get('error', 'invalid archive')}")
+
+
+def render_connector_sync() -> None:
+    with st.expander("Cloud document connectors", expanded=False):
+        st.caption("Import a permission-aware manifest from Google Drive, Dropbox, or OneDrive. OAuth adapters can produce this schema without exposing provider tokens to the app.")
+        manifest_file = st.file_uploader("Connector manifest JSON", type=["json"], key="connector_manifest_file")
+        if st.button("Sync connector manifest", key="sync_connector_manifest", use_container_width=True):
+            if not manifest_file:
+                st.warning("Upload a connector manifest first.")
+                return
+            try:
+                manifest = json.loads(manifest_file.getvalue().decode("utf-8"))
+                report = sync_connector_manifest(manifest, get_storage_workspace_id())
+                collection_name = sanitize_collection_name(report["collection"])
+                documents = []
+                for item in report["accepted"]:
+                    documents.extend(split_text_with_metadata(item["text"], {
+                        "file_name": item["name"],
+                        "file_type": f"{report['provider']} connector",
+                        "connector_provider": report["provider"],
+                        "connector_id": item["id"],
+                        "connector_permissions": item["permissions"],
+                        "connector_updated_at": item["updated_at"],
+                    }))
+                if documents:
+                    save_documents_json(collection_name, documents)
+                    index_ready = create_faiss_vector_store(collection_name, documents) is not None
+                    st.success(f"Synced {len(report['accepted'])} files into '{collection_name}'. Index ready: {index_ready}.")
+                else:
+                    st.warning("No readable documents were found in the manifest.")
+                if report["rejected"]:
+                    st.warning(f"Skipped {len(report['rejected'])} items because read permission or content was missing.")
+            except (UnicodeDecodeError, json.JSONDecodeError, PermissionError, ValueError) as error:
+                st.error(f"Connector sync failed: {error}")
 
 
 def login_lockout_remaining(username: str) -> int:
@@ -4563,6 +4598,7 @@ def main():
         render_workspace_collaboration()
         render_account_security()
         render_backup_dashboard()
+        render_connector_sync()
         render_security_controls()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":

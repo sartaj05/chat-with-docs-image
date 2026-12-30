@@ -11,6 +11,7 @@ from langchain_core.embeddings import Embeddings
 from PIL import Image
 
 import app
+from chat_with_docs.connectors import sync_connector_manifest
 from chat_with_docs.source_preview import build_source_anchor_id
 
 
@@ -291,6 +292,21 @@ def test_backup_reports_include_verification_status(tmp_path):
 
     assert reports[0]["valid"] is True
     assert reports[0]["file_name"] == "backup.zip"
+
+
+def test_connector_manifest_enforces_workspace_and_read_permissions():
+    report = sync_connector_manifest({
+        "provider": "google_drive",
+        "workspace_id": "alice",
+        "collection": "drive_docs",
+        "items": [
+            {"id": "1", "name": "allowed.txt", "text": "hello", "permissions": ["read"]},
+            {"id": "2", "name": "blocked.txt", "text": "secret", "permissions": ["write"]},
+        ],
+    }, "alice")
+
+    assert [item["name"] for item in report["accepted"]] == ["allowed.txt"]
+    assert report["rejected"][0]["reason"] == "read permission missing"
 
 
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
