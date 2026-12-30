@@ -109,6 +109,12 @@ from chat_with_docs.notifications import (
 )
 from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
 from chat_with_docs.indexing_cache import CachedEmbeddings, cache_namespace
+from chat_with_docs.connector_scheduler import (
+    get_sync_schedule,
+    mark_sync_completed,
+    save_sync_schedule,
+    sync_is_due,
+)
 
 load_dotenv()
 initialize_observability("web")
@@ -155,6 +161,7 @@ COMMENTS_JSON = "workspace_comments.json"
 SHARE_LINKS_JSON = "share_links.json"
 NOTIFICATIONS_JSON = "notifications.json"
 MODEL_USAGE_JSON = "model_usage.json"
+CONNECTOR_SYNC_STATE_JSON = "connector_sync_state.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1602,20 +1609,50 @@ def render_connector_sync() -> None:
                 value=f"{provider}_sync",
                 key="oauth_connector_collection",
             )
+            schedule = get_sync_schedule(get_connector_sync_state_path(), provider, collection)
             if access_token and st.button("Sync authorized connector", key="sync_oauth_connector", use_container_width=True):
                 try:
-                    report = sync_oauth_connector(
-                        provider,
-                        access_token,
-                        get_storage_workspace_id(),
-                        collection,
-                    )
-                    _save_connector_report(report)
-                    st.success(f"OAuth sync imported {len(report['accepted'])} readable files.")
+                    report, changed_count = run_scheduled_connector_sync(provider, access_token, collection, schedule)
+                    st.success(f"OAuth sync processed {changed_count} changed/readable file(s).")
                     if report["rejected"]:
                         st.warning(f"Skipped {len(report['rejected'])} items without readable content.")
                 except (RuntimeError, PermissionError, ValueError) as error:
                     st.error(f"OAuth connector sync failed: {error}")
+            with st.expander("Scheduled delta sync", expanded=False):
+                schedule_enabled = st.checkbox(
+                    "Enable scheduled sync when this workspace is opened",
+                    value=bool(schedule.get("enabled", False)) if schedule else False,
+                    key=f"connector_schedule_enabled_{provider}_{collection}",
+                )
+                schedule_interval = st.selectbox(
+                    "Sync interval",
+                    [15, 60, 240, 1440],
+                    index=[15, 60, 240, 1440].index(
+                        int(schedule.get("interval_minutes", 60))
+                    ) if schedule and int(schedule.get("interval_minutes", 60)) in [15, 60, 240, 1440] else 1,
+                    format_func=lambda minutes: f"Every {minutes} minutes" if minutes < 1440 else "Every 24 hours",
+                    key=f"connector_schedule_interval_{provider}_{collection}",
+                )
+                if st.button("Save connector schedule", key=f"save_connector_schedule_{provider}_{collection}", use_container_width=True):
+                    schedule = save_sync_schedule(
+                        get_connector_sync_state_path(),
+                        provider=provider,
+                        collection=collection,
+                        interval_minutes=schedule_interval,
+                        enabled=schedule_enabled,
+                        last_sync_at=(schedule or {}).get("last_sync_at", ""),
+                    )
+                    st.success("Connector schedule saved.")
+                if access_token and schedule and schedule.get("enabled") and sync_is_due(schedule):
+                    try:
+                        report, changed_count = run_scheduled_connector_sync(provider, access_token, collection, schedule)
+                        st.success(f"Scheduled delta sync completed: {changed_count} changed file(s).")
+                        if report["rejected"]:
+                            st.warning(f"Skipped {len(report['rejected'])} items without readable content.")
+                    except (RuntimeError, PermissionError, ValueError) as error:
+                        st.error(f"Scheduled connector sync failed: {error}")
+                elif schedule and schedule.get("enabled"):
+                    st.caption(f"Last sync: {schedule.get('last_sync_at') or 'not yet run'}")
 
         st.markdown("**Offline manifest import**")
         st.caption("Use this when provider OAuth is unavailable or when an external connector exports a reviewed manifest.")
@@ -1654,6 +1691,62 @@ def _save_connector_report(report: Dict[str, Any]) -> None:
     if documents:
         save_documents_json(collection_name, documents)
         create_faiss_vector_store(collection_name, documents)
+
+
+def _merge_connector_report(report: Dict[str, Any]) -> int:
+    """Merge changed connector files without deleting unchanged indexed files."""
+    collection_name = sanitize_collection_name(report["collection"])
+    incoming = []
+    incoming_names = set()
+    for item in report["accepted"]:
+        incoming_names.add(item["name"])
+        incoming.extend(split_text_with_metadata(item["text"], {
+            "file_name": item["name"],
+            "file_type": f"{report['provider']} connector",
+            "connector_provider": report["provider"],
+            "connector_id": item["id"],
+            "connector_permissions": item["permissions"],
+            "connector_updated_at": item["updated_at"],
+        }))
+    if not incoming:
+        return 0
+    existing = load_documents_json(collection_name)
+    merged = [
+        document for document in existing
+        if document.metadata.get("file_name") not in incoming_names
+    ] + incoming
+    create_faiss_vector_store(collection_name, merged, version_reason="connector-delta")
+    return len(incoming_names)
+
+
+def run_scheduled_connector_sync(
+    provider: str,
+    access_token: str,
+    collection: str,
+    schedule: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], int]:
+    since = (schedule or {}).get("last_sync_at", "")
+    report = sync_oauth_connector(
+        provider,
+        access_token,
+        get_storage_workspace_id(),
+        collection,
+        since=since,
+    )
+    changed_count = _merge_connector_report(report) if since else len(report.get("accepted", []))
+    if not since:
+        _save_connector_report(report)
+    if schedule:
+        updated_schedule = mark_sync_completed(schedule)
+        save_sync_schedule(
+            get_connector_sync_state_path(),
+            provider=updated_schedule["provider"],
+            collection=updated_schedule["collection"],
+            interval_minutes=updated_schedule["interval_minutes"],
+            enabled=updated_schedule["enabled"],
+            last_sync_at=updated_schedule["last_sync_at"],
+        )
+    return report, changed_count
 
 
 def login_lockout_remaining(username: str) -> int:
@@ -1971,6 +2064,10 @@ def get_notifications_path() -> str:
     # Notifications intentionally live above individual local user folders so
     # a mention can be delivered to another local account in the same app.
     return os.path.join(APP_DATA_DIR, NOTIFICATIONS_JSON)
+
+
+def get_connector_sync_state_path() -> str:
+    return os.path.join(get_workspace_root(), CONNECTOR_SYNC_STATE_JSON)
 
 
 def notify_workspace(

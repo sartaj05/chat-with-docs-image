@@ -345,9 +345,16 @@ def sync_oauth_connector(
     access_token: str,
     workspace_id: str,
     collection: str,
+    since: str = "",
 ) -> Dict[str, Any]:
     manifest = fetch_oauth_manifest(provider, access_token, workspace_id, collection)
-    return sync_connector_manifest(manifest, workspace_id)
+    if since:
+        from chat_with_docs.connector_scheduler import filter_manifest_delta
+        manifest = filter_manifest_delta(manifest, since)
+    report = sync_connector_manifest(manifest, workspace_id)
+    report["delta"] = bool(since)
+    report["since"] = since
+    return report
 
 
 def sync_connector_manifest(manifest: Dict[str, Any], workspace_id: str) -> Dict[str, Any]:
