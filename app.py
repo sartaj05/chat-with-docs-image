@@ -1247,6 +1247,19 @@ def render_workspace_collaboration() -> None:
             st.caption("No workspace comments yet.")
 
 
+def render_account_security() -> None:
+    with st.expander("Account security", expanded=False):
+        if st.session_state.get("auth_source") != "local":
+            st.info("Password recovery and MFA are managed by the configured OIDC provider.")
+            return
+        current_password = st.text_input("Current password", type="password", key="current_password_change")
+        new_password = st.text_input("New password", type="password", key="new_password_change")
+        confirm_password = st.text_input("Confirm new password", type="password", key="confirm_password_change")
+        if st.button("Change password", key="change_local_password", use_container_width=True):
+            success, message = change_local_password(current_password, new_password, confirm_password)
+            (st.success if success else st.error)(message)
+
+
 def login_lockout_remaining(username: str) -> int:
     security = get_user_security(username)
     locked_until = security.get("locked_until")
@@ -1385,6 +1398,29 @@ def register_user(username: str, password: str) -> Tuple[bool, str]:
     audit_event("account_created", username=username)
     migrate_legacy_collections(username)
     return True, "Account created."
+
+
+def change_local_password(current_password: str, new_password: str, confirm_password: str) -> Tuple[bool, str]:
+    username = st.session_state.get("authenticated_user")
+    if not username or st.session_state.get("auth_source") != "local":
+        return False, "Password changes are managed by the configured OIDC provider."
+    if new_password != confirm_password:
+        return False, "New passwords do not match."
+    if len(new_password) < 8:
+        return False, "New password must contain at least 8 characters."
+    users = load_users()
+    account = users.get(username)
+    if not account or not verify_password(current_password, account.get("password_hash", "")):
+        return False, "Current password is incorrect."
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        connection.execute(
+            "UPDATE users SET password_hash = ? WHERE username = ?",
+            (hash_password(new_password), username),
+        )
+        connection.commit()
+    audit_event("password_changed", username=username)
+    return True, "Password changed successfully."
 
 
 def get_oidc_claims() -> Dict[str, str]:
@@ -4478,6 +4514,7 @@ def main():
 
         render_workspace_selector()
         render_workspace_collaboration()
+        render_account_security()
         render_security_controls()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":

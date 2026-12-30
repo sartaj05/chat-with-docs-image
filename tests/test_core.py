@@ -267,6 +267,21 @@ def test_comment_mentions_are_extracted_and_deduplicated():
     assert app.extract_comment_mentions("Please check @alice and @bob; @alice can approve.") == ["alice", "bob"]
 
 
+def test_local_password_can_be_changed_after_current_password_verification(monkeypatch, tmp_path):
+    auth_db = tmp_path / "auth.db"
+    monkeypatch.setattr(app, "AUTH_DB", str(auth_db))
+    monkeypatch.setattr(app, "USERS_FILE", str(tmp_path / "users.json"))
+    app.initialize_auth_database()
+    app.register_user("alice", "old-password")
+    app.st.session_state["authenticated_user"] = "alice"
+    app.st.session_state["auth_source"] = "local"
+
+    success, message = app.change_local_password("old-password", "new-password", "new-password")
+
+    assert success, message
+    assert app.verify_password("new-password", app.load_users()["alice"]["password_hash"])
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",
