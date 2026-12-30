@@ -59,6 +59,7 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
             "finished": "completed",
             "started": meta.get("status", "processing"),
             "stopped": "cancelled",
+            "canceled": "cancelled",
         }.get(raw_status, raw_status)
         return {
             "id": job.id,
@@ -85,6 +86,22 @@ def retry_document_processing(job_id: str) -> str:
     if not job.args:
         raise RuntimeError("The failed job has no retryable payload.")
     return enqueue_document_processing(job.args[0])
+
+
+def cancel_document_processing(job_id: str) -> str:
+    """Cancel a queued or active RQ document job."""
+    if not queue_enabled():
+        raise RuntimeError("REDIS_URL is not configured.")
+    try:
+        from rq.job import Job
+    except ImportError as error:
+        raise RuntimeError("Install rq to cancel background document processing.") from error
+    job = Job.fetch(job_id, connection=_connection())
+    status = job.get_status(refresh=True)
+    if status in {"finished", "failed", "stopped", "canceled"}:
+        raise RuntimeError("Only queued or active document jobs can be cancelled.")
+    job.cancel()
+    return job.id
 
 
 def update_job_progress(status: str, progress: int, message: str = "") -> None:

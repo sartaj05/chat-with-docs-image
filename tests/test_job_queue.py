@@ -1,6 +1,6 @@
 import pytest
 
-from chat_with_docs.job_queue import get_job_status, queue_enabled, retry_document_processing
+from chat_with_docs.job_queue import cancel_document_processing, get_job_status, queue_enabled, retry_document_processing
 from chat_with_docs.healthcheck import run_health_checks
 
 
@@ -16,6 +16,13 @@ def test_retry_requires_redis(monkeypatch):
 
     with pytest.raises(RuntimeError, match="REDIS_URL"):
         retry_document_processing("missing-job")
+
+
+def test_cancel_requires_redis(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+    with pytest.raises(RuntimeError, match="REDIS_URL"):
+        cancel_document_processing("missing-job")
 
 
 def test_worker_readiness_stays_strict_without_queue(monkeypatch):

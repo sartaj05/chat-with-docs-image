@@ -49,7 +49,7 @@ from chat_with_docs.dashboard_memory_suggestions import (
 )
 from chat_with_docs.durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
 from chat_with_docs.healthcheck import allow_degraded_startup, production_configuration_gaps
-from chat_with_docs.job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
+from chat_with_docs.job_queue import cancel_document_processing, enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
 from chat_with_docs.observability import (
     capture_exception,
     extract_usage_metadata,
@@ -2568,6 +2568,14 @@ def render_processing_job_status() -> None:
                 st.rerun()
             except RuntimeError as error:
                 st.error(f"Could not retry job: {error}")
+    elif job_status in {"queued", "processing", "started"} and has_permission("edit"):
+        if st.button("Cancel processing job", key="cancel_processing_job"):
+            try:
+                cancel_document_processing(job_id)
+                st.success("Processing job cancelled.")
+                st.rerun()
+            except RuntimeError as error:
+                st.error(f"Could not cancel job: {error}")
     if job_status in {"completed", "failed", "cancelled"}:
         if st.button("Dismiss job status", key="dismiss_processing_job"):
             st.session_state.processing_job_id = None
