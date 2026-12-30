@@ -12,3 +12,5 @@ auth.db-shm
 auth.db-wal
 info.txt
 .streamlit/secrets.toml
+.venv
+portfolio_screenshot_work/
