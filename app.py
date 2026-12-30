@@ -92,6 +92,13 @@ from chat_with_docs.workspace_features import (
     write_json,
 )
 from chat_with_docs.security_controls import SlidingWindowRateLimiter, security_metadata_html
+from chat_with_docs.share_links import (
+    create_share_link,
+    list_share_links,
+    load_shared_document_text,
+    resolve_share_token,
+    revoke_share_link,
+)
 
 load_dotenv()
 initialize_observability("web")
@@ -135,6 +142,7 @@ COMPARISONS_JSON = "comparisons.json"
 SAVED_SEARCHES_JSON = "saved_searches.json"
 BOOKMARKS_JSON = "bookmarks.json"
 COMMENTS_JSON = "workspace_comments.json"
+SHARE_LINKS_JSON = "share_links.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1729,6 +1737,61 @@ def get_storage_workspace_id() -> str:
         return active_workspace_id
     username = st.session_state.get("authenticated_user")
     return sanitize_collection_name(username) if username else "anonymous"
+
+
+def get_share_links_path() -> str:
+    return os.path.join(APP_DATA_DIR, SHARE_LINKS_JSON)
+
+
+def get_app_base_url() -> str:
+    configured = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    try:
+        headers = st.context.headers
+        host = headers.get("X-Forwarded-Host") or headers.get("Host")
+        scheme = headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip()
+        if host:
+            return f"{scheme}://{host}".rstrip("/")
+    except Exception:
+        pass
+    return "http://localhost:8501"
+
+
+def create_document_share_link(collection_name: str, file_name: str, expires_in_minutes: int) -> Dict[str, Any]:
+    return create_share_link(
+        get_share_links_path(),
+        workspace_id=get_storage_workspace_id(),
+        collection_name=collection_name,
+        file_name=file_name,
+        documents_path=get_documents_json_path(collection_name),
+        expires_in_minutes=expires_in_minutes,
+        base_url=get_app_base_url(),
+    )
+
+
+def render_shared_document() -> bool:
+    """Render a token-protected document before the normal login gate."""
+    try:
+        token = str(st.query_params.get("share", "")).strip()
+    except Exception:
+        token = ""
+    if not token:
+        return False
+    record = resolve_share_token(get_share_links_path(), token)
+    if not record:
+        st.error("This document link is invalid, revoked, or expired.")
+        return True
+    text = load_shared_document_text(record)
+    st.title("Shared document preview")
+    st.caption(
+        f"{record.get('file_name', 'Document')} · expires {record.get('expires_at', 'unknown time')}"
+    )
+    if text:
+        st.text_area("Read-only document text", value=text, height=520, disabled=True)
+    else:
+        st.warning("The shared document is no longer available in this workspace.")
+    return True
 
 
 def get_collections_dir() -> str:
@@ -4172,6 +4235,61 @@ def render_file_manager(collection_name: str):
                 if st.button("Delete", key=f"file_delete_{collection_name}_{index}_{file_name}", use_container_width=True, disabled=not has_permission("delete")):
                     st.session_state[f"confirm_delete_{collection_name}_{file_name}"] = True
 
+            with st.expander("Create secure share link", expanded=False):
+                share_duration = st.selectbox(
+                    "Link expires after",
+                    [15, 60, 240, 1440, 10080],
+                    format_func=lambda minutes: (
+                        f"{minutes // 60} hour(s)" if minutes >= 60 and minutes < 1440
+                        else "7 days" if minutes == 10080
+                        else "24 hours" if minutes == 1440
+                        else f"{minutes} minutes"
+                    ),
+                    key=f"share_duration_{collection_name}_{index}_{file_name}",
+                )
+                if st.button(
+                    "Generate expiring link",
+                    key=f"share_create_{collection_name}_{index}_{file_name}",
+                    use_container_width=True,
+                    disabled=not has_permission("view"),
+                ):
+                    share_record = create_document_share_link(collection_name, file_name, share_duration)
+                    st.session_state[f"share_result_{collection_name}_{file_name}"] = share_record
+                    audit_event(
+                        "document_share_link_created",
+                        target=file_name,
+                        details={
+                            "collection": collection_name,
+                            "share_id": share_record["share_id"],
+                            "expires_at": share_record["expires_at"],
+                        },
+                    )
+                share_result = st.session_state.get(f"share_result_{collection_name}_{file_name}")
+                if share_result:
+                    st.text_input(
+                        "Copy this link",
+                        value=share_result["url"],
+                        key=f"share_url_{collection_name}_{index}_{file_name}",
+                    )
+                    st.caption(f"Expires {share_result['expires_at']}. Anyone with this link can view this file until then.")
+                active_links = list_share_links(
+                    get_share_links_path(),
+                    workspace_id=get_storage_workspace_id(),
+                    collection_name=collection_name,
+                    file_name=file_name,
+                )
+                for link in active_links[:3]:
+                    st.caption(f"Active link · expires {link.get('expires_at', 'unknown time')}")
+                    if st.button(
+                        "Revoke link",
+                        key=f"share_revoke_{collection_name}_{index}_{file_name}_{link['share_id']}",
+                        use_container_width=True,
+                    ):
+                        if revoke_share_link(get_share_links_path(), link["share_id"]):
+                            audit_event("document_share_link_revoked", target=file_name, details={"share_id": link["share_id"]})
+                            st.success("Share link revoked.")
+                            st.rerun()
+
             if st.session_state.get(f"preview_{collection_name}_{file_name}"):
                 st.text_area(
                     "File preview",
@@ -4649,6 +4767,8 @@ def get_file_type_counts(uploaded_files):
 
 def main():
     st.set_page_config(page_title="Document Summary Assistant", page_icon="📄", layout="wide")
+    if render_shared_document():
+        return
     initialize_session_state()
     apply_custom_css()
     render_security_metadata()
