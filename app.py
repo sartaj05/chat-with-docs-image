@@ -120,6 +120,11 @@ from chat_with_docs.notification_preferences import (
 from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
 from chat_with_docs.indexing_cache import CachedEmbeddings, cache_namespace
 from chat_with_docs.ocr_quality import build_ocr_quality_report
+from chat_with_docs.metadata_migrations import (
+    migrate_file_metadata,
+    normalize_saved_search_records,
+    normalize_search_filters,
+)
 from chat_with_docs.connector_scheduler import (
     get_sync_schedule,
     mark_sync_completed,
@@ -3043,6 +3048,14 @@ def remember_uploaded_file_hashes(collection_name: str, uploaded_files) -> None:
 def get_collection_files(collection_name: str) -> List[Dict]:
     documents = load_documents_json(collection_name)
     registry = load_file_metadata(collection_name)
+    migrated_registry, migrated_count = migrate_file_metadata(
+        get_collection_path(collection_name),
+        serialize_documents(documents),
+        registry,
+    )
+    if migrated_count:
+        registry = migrated_registry
+        save_file_metadata(collection_name, registry)
     files = {}
     for doc in documents:
         file_name = doc.metadata.get("file_name", "Unknown")
@@ -5237,11 +5250,15 @@ def load_saved_searches() -> List[Dict[str, Any]]:
                 st.session_state.get("authenticated_user", ""),
             )
             if durable_searches:
-                return durable_searches
+                normalized, _ = normalize_saved_search_records(durable_searches)
+                return normalized
         except DurableStorageError as error:
             st.warning(f"Durable saved searches unavailable; using local searches: {error}")
     records = read_json(get_saved_searches_path(), [])
-    return records if isinstance(records, list) else []
+    normalized, changed = normalize_saved_search_records(records if isinstance(records, list) else [])
+    if changed:
+        write_json(get_saved_searches_path(), normalized)
+    return normalized
 
 
 def save_named_search_record(
@@ -5255,7 +5272,7 @@ def save_named_search_record(
         get_saved_searches_path(),
         name,
         query,
-        filters,
+        normalize_search_filters(filters),
         collection_name,
         search_mode,
     )
