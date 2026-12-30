@@ -102,6 +102,7 @@ from chat_with_docs.share_links import (
     record_share_access,
     resolve_share_token,
     revoke_share_link,
+    share_token_digest,
 )
 from chat_with_docs.notifications import (
     add_notification,
@@ -1485,10 +1486,10 @@ def render_notification_center() -> None:
     if not username:
         return
     workspace_id = get_storage_workspace_id()
-    count = unread_count(get_notifications_path(), username, workspace_id)
+    count = len(load_workspace_notifications(username, workspace_id, include_read=False))
     label = f"Notifications ({count} unread)" if count else "Notifications"
     with st.expander(label, expanded=False):
-        preferences = load_preferences(get_notification_preferences_path(), username)
+        preferences = get_workspace_notification_preferences(username)
         with st.container(border=True):
             st.markdown("**Notification preferences**")
             mentions_enabled = st.checkbox(
@@ -1512,7 +1513,7 @@ def render_notification_center() -> None:
                 key="notification_email_address",
             )
             if st.button("Save notification preferences", key="save_notification_preferences", use_container_width=True):
-                save_preferences(
+                saved_preferences = save_preferences(
                     get_notification_preferences_path(),
                     username,
                     {
@@ -1522,18 +1523,24 @@ def render_notification_center() -> None:
                         "email": email_address,
                     },
                 )
+                try:
+                    durable_storage.save_notification_preferences(
+                        workspace_id,
+                        username,
+                        saved_preferences,
+                    )
+                except DurableStorageError:
+                    pass
                 st.success("Notification preferences saved.")
             if email_enabled and not smtp_configured():
                 st.caption("SMTP is not configured, so email remains disabled until SMTP_HOST and SMTP_FROM are set.")
-        notifications = list_notifications(
-            get_notifications_path(),
-            recipient=username,
-            workspace_id=workspace_id,
-            include_read=True,
-            limit=30,
-        )
+        notifications = load_workspace_notifications(username, workspace_id, include_read=True)
         if count and st.button("Mark all as read", key="mark_all_notifications_read", use_container_width=True):
             mark_all_notifications_read(get_notifications_path(), username, workspace_id)
+            try:
+                durable_storage.mark_all_notifications_read(workspace_id, username)
+            except DurableStorageError:
+                pass
             st.rerun()
         if not notifications:
             st.caption("No notifications yet.")
@@ -1550,6 +1557,10 @@ def render_notification_center() -> None:
                 use_container_width=True,
             ):
                 mark_notification_read(get_notifications_path(), item["notification_id"])
+                try:
+                    durable_storage.mark_notification_read(workspace_id, item["notification_id"])
+                except DurableStorageError:
+                    pass
                 st.rerun()
 
 
@@ -2176,7 +2187,11 @@ def notify_workspace(
     body: str = "",
     dedupe_key: str = "",
 ) -> Dict[str, Any]:
-    if not should_notify(get_notification_preferences_path(), recipient, kind):
+    preferences = get_workspace_notification_preferences(recipient)
+    kind_enabled = preferences.get("mentions_enabled", True) if kind == "mention" else (
+        preferences.get("job_failures_enabled", True) if kind == "job_failure" else True
+    )
+    if not kind_enabled:
         return {"suppressed": True, "recipient": recipient, "kind": kind}
     notification = add_notification(
         get_notifications_path(),
@@ -2187,7 +2202,10 @@ def notify_workspace(
         body=body,
         dedupe_key=dedupe_key,
     )
-    preferences = load_preferences(get_notification_preferences_path(), recipient)
+    try:
+        durable_storage.save_notification(get_storage_workspace_id(), notification)
+    except DurableStorageError:
+        pass
     if preferences.get("email_enabled") and preferences.get("email") and smtp_configured():
         try:
             send_notification_email(preferences["email"], title, body)
@@ -2195,6 +2213,46 @@ def notify_workspace(
             # In-app delivery remains successful when SMTP is temporarily down.
             pass
     return notification
+
+
+def get_workspace_notification_preferences(recipient: str) -> Dict[str, Any]:
+    preferences = load_preferences(get_notification_preferences_path(), recipient)
+    if durable_storage.postgres_read_enabled:
+        try:
+            durable_preferences = durable_storage.load_notification_preferences(
+                get_storage_workspace_id(),
+                recipient,
+            )
+            if durable_preferences:
+                preferences.update(durable_preferences)
+        except DurableStorageError:
+            pass
+    return preferences
+
+
+def load_workspace_notifications(
+    username: str,
+    workspace_id: str,
+    include_read: bool = False,
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            return durable_storage.load_notifications(
+                workspace_id,
+                username,
+                include_read=include_read,
+                limit=limit,
+            )
+        except DurableStorageError:
+            pass
+    return list_notifications(
+        get_notifications_path(),
+        recipient=username,
+        workspace_id=workspace_id,
+        include_read=include_read,
+        limit=limit,
+    )
 
 
 def get_app_base_url() -> str:
@@ -2218,7 +2276,7 @@ def create_document_share_link(
     expires_in_minutes: int,
     permission: str = "view",
 ) -> Dict[str, Any]:
-    return create_share_link(
+    record = create_share_link(
         get_share_links_path(),
         workspace_id=get_storage_workspace_id(),
         collection_name=collection_name,
@@ -2227,6 +2285,29 @@ def create_document_share_link(
         expires_in_minutes=expires_in_minutes,
         permission=permission,
         base_url=get_app_base_url(),
+    )
+    try:
+        durable_storage.save_share_link(get_storage_workspace_id(), record)
+    except DurableStorageError:
+        pass
+    return record
+
+
+def load_workspace_share_links(collection_name: str, file_name: str) -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            return durable_storage.list_share_links(
+                get_storage_workspace_id(),
+                collection_name=collection_name,
+                file_name=file_name,
+            )
+        except DurableStorageError:
+            pass
+    return list_share_links(
+        get_share_links_path(),
+        workspace_id=get_storage_workspace_id(),
+        collection_name=collection_name,
+        file_name=file_name,
     )
 
 
@@ -2239,10 +2320,26 @@ def render_shared_document() -> bool:
     if not token:
         return False
     record = resolve_share_token(get_share_links_path(), token)
+    if not record and durable_storage.postgres_read_enabled:
+        try:
+            record = durable_storage.load_share_link_by_token_hash(share_token_digest(token))
+            if record and record.get("revoked"):
+                record = None
+            if record and record.get("expires_at"):
+                expires_at = record["expires_at"]
+                if hasattr(expires_at, "tzinfo") and expires_at <= datetime.now(expires_at.tzinfo):
+                    record = None
+        except DurableStorageError:
+            record = None
     if not record:
         st.error("This document link is invalid, revoked, or expired.")
         return True
     text = load_shared_document_text(record)
+    if record.get("share_id") and durable_storage.postgres_enabled:
+        try:
+            durable_storage.record_share_link_access(record["share_id"], "view")
+        except DurableStorageError:
+            pass
     st.title("Shared document preview")
     st.caption(
         f"{record.get('file_name', 'Document')} · expires {record.get('expires_at', 'unknown time')}"
@@ -2258,6 +2355,10 @@ def render_shared_document() -> bool:
                 key=f"shared_download_{record.get('share_id')}",
             ):
                 record_share_access(get_share_links_path(), record["share_id"], action="download")
+                try:
+                    durable_storage.record_share_link_access(record["share_id"], "download")
+                except DurableStorageError:
+                    pass
         else:
             st.caption("This link is view-only; downloading is disabled by the owner.")
     else:
@@ -5067,12 +5168,7 @@ def render_file_manager(collection_name: str):
                     )
                     permission_label = "view only" if share_result.get("permission") == "view" else "view and download"
                     st.caption(f"Expires {share_result['expires_at']} · {permission_label}.")
-                active_links = list_share_links(
-                    get_share_links_path(),
-                    workspace_id=get_storage_workspace_id(),
-                    collection_name=collection_name,
-                    file_name=file_name,
-                )
+                active_links = load_workspace_share_links(collection_name, file_name)
                 for link in active_links[:3]:
                     st.caption(
                         f"Active link · {link.get('permission', 'view')} · "
@@ -5085,7 +5181,14 @@ def render_file_manager(collection_name: str):
                         key=f"share_revoke_{collection_name}_{index}_{file_name}_{link['share_id']}",
                         use_container_width=True,
                     ):
-                        if revoke_share_link(get_share_links_path(), link["share_id"]):
+                        local_revoked = revoke_share_link(get_share_links_path(), link["share_id"])
+                        durable_revoked = False
+                        try:
+                            durable_storage.revoke_share_link(get_storage_workspace_id(), link["share_id"])
+                            durable_revoked = durable_storage.postgres_enabled
+                        except DurableStorageError:
+                            pass
+                        if local_revoked or durable_revoked:
                             audit_event("document_share_link_revoked", target=file_name, details={"share_id": link["share_id"]})
                             st.success("Share link revoked.")
                             st.rerun()

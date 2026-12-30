@@ -913,6 +913,238 @@ class DurableStorage:
                     (workspace_id, username, action, target, json.dumps(details or {}, ensure_ascii=False))
                 )
 
+    def save_notification(self, workspace_id: str, notification: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    if notification.get("dedupe_key"):
+                        cursor.execute(
+                            """
+                            SELECT notification_id FROM app_notifications
+                            WHERE workspace_id = %s AND recipient = %s AND dedupe_key = %s
+                            """,
+                            (workspace_id, notification.get("recipient", ""), notification.get("dedupe_key", "")),
+                        )
+                        if cursor.fetchone():
+                            return
+                    cursor.execute(
+                        """
+                        INSERT INTO app_notifications(
+                            notification_id, workspace_id, recipient, kind, title, body, dedupe_key, created_at, read_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (notification_id) DO NOTHING
+                        """,
+                        (
+                            notification["notification_id"], workspace_id, notification.get("recipient", ""),
+                            notification.get("kind", "general"), notification.get("title", "Notification"),
+                            notification.get("body", ""), notification.get("dedupe_key", ""),
+                            notification.get("created_at"), notification.get("read_at"),
+                        ),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save notification: {db_error}") from db_error
+
+    def load_notifications(
+        self,
+        workspace_id: str,
+        recipient: str,
+        include_read: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        read_clause = "" if include_read else "AND read_at IS NULL"
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT notification_id, workspace_id, recipient, kind, title, body,
+                               dedupe_key, created_at, read_at
+                        FROM app_notifications
+                        WHERE workspace_id = %s AND recipient = %s
+                        """ + read_clause + """
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                        """,
+                        (workspace_id, str(recipient).casefold(), max(1, min(int(limit), 200))),
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not load notifications: {db_error}") from db_error
+
+    def mark_notification_read(self, workspace_id: str, notification_id: str) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE app_notifications SET read_at = NOW() WHERE workspace_id = %s AND notification_id = %s",
+                        (workspace_id, notification_id),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not mark notification read: {db_error}") from db_error
+
+    def mark_all_notifications_read(self, workspace_id: str, recipient: str) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE app_notifications SET read_at = NOW() WHERE workspace_id = %s AND recipient = %s AND read_at IS NULL",
+                        (workspace_id, str(recipient).casefold()),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not mark notifications read: {db_error}") from db_error
+
+    def save_notification_preferences(self, workspace_id: str, recipient: str, preferences: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_notification_preferences(workspace_id, recipient, preferences)
+                        VALUES (%s, %s, %s::jsonb)
+                        ON CONFLICT (workspace_id, recipient) DO UPDATE SET
+                            preferences = EXCLUDED.preferences, updated_at = NOW()
+                        """,
+                        (workspace_id, str(recipient).casefold(), json.dumps(preferences or {}, ensure_ascii=False)),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save notification preferences: {db_error}") from db_error
+
+    def load_notification_preferences(self, workspace_id: str, recipient: str) -> Dict[str, Any]:
+        if not self.postgres_read_enabled:
+            return {}
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT preferences FROM app_notification_preferences WHERE workspace_id = %s AND recipient = %s",
+                        (workspace_id, str(recipient).casefold()),
+                    )
+                    row = cursor.fetchone()
+                    return dict(row["preferences"] or {}) if row else {}
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not load notification preferences: {db_error}") from db_error
+
+    def save_share_link(self, workspace_id: str, record: Dict[str, Any]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO app_share_links(
+                            share_id, workspace_id, collection_name, file_name, documents_path,
+                            token_hash, permission, created_at, expires_at, revoked,
+                            access_count, last_accessed_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (share_id) DO UPDATE SET
+                            permission = EXCLUDED.permission, expires_at = EXCLUDED.expires_at,
+                            revoked = EXCLUDED.revoked
+                        """,
+                        (
+                            record["share_id"], workspace_id, record.get("collection_name", ""),
+                            record.get("file_name", ""), record.get("documents_path", ""),
+                            record.get("token_hash", ""), record.get("permission", "view"),
+                            record.get("created_at"), record.get("expires_at"), bool(record.get("revoked")),
+                            int(record.get("access_count", 0) or 0), record.get("last_accessed_at"),
+                        ),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not save share link: {db_error}") from db_error
+
+    def load_share_link_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return None
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT * FROM app_share_links WHERE token_hash = %s", (token_hash,))
+                    row = cursor.fetchone()
+                    return dict(row) if row else None
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not load share link: {db_error}") from db_error
+
+    def list_share_links(
+        self,
+        workspace_id: str,
+        collection_name: str = "",
+        file_name: str = "",
+        include_expired: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        clauses = ["workspace_id = %s"]
+        parameters: List[Any] = [workspace_id]
+        if collection_name:
+            clauses.append("collection_name = %s")
+            parameters.append(collection_name)
+        if file_name:
+            clauses.append("file_name = %s")
+            parameters.append(file_name)
+        if not include_expired:
+            clauses.extend(["revoked = FALSE", "expires_at > NOW()"])
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT * FROM app_share_links WHERE " + " AND ".join(clauses) + " ORDER BY created_at DESC",
+                        parameters,
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not list share links: {db_error}") from db_error
+
+    def revoke_share_link(self, workspace_id: str, share_id: str) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE app_share_links SET revoked = TRUE WHERE workspace_id = %s AND share_id = %s",
+                        (workspace_id, share_id),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not revoke share link: {db_error}") from db_error
+
+    def record_share_link_access(self, share_id: str, action: str = "view") -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO app_share_link_accesses(share_id, action) VALUES (%s, %s)",
+                        (share_id, action or "view"),
+                    )
+                    cursor.execute(
+                        "UPDATE app_share_links SET access_count = access_count + 1, last_accessed_at = NOW() WHERE share_id = %s",
+                        (share_id,),
+                    )
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not record share link access: {db_error}") from db_error
+
     def list_audit_events(
         self,
         workspace_id: str,

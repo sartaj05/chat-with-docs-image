@@ -50,6 +50,10 @@ def _token_digest(token: str) -> str:
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
 
+def share_token_digest(token: str) -> str:
+    return _token_digest(token)
+
+
 def create_share_link(
     path: str | Path,
     *,
