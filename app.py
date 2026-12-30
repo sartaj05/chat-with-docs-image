@@ -118,6 +118,7 @@ from chat_with_docs.notification_preferences import (
 )
 from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
 from chat_with_docs.indexing_cache import CachedEmbeddings, cache_namespace
+from chat_with_docs.ocr_quality import build_ocr_quality_report
 from chat_with_docs.connector_scheduler import (
     get_sync_schedule,
     mark_sync_completed,
@@ -5060,6 +5061,38 @@ def render_file_manager(collection_name: str):
             st.divider()
 
 
+def render_ocr_quality_dashboard(collection_name: str) -> None:
+    report = build_ocr_quality_report(load_documents_json(collection_name), OCR_REVIEW_THRESHOLD)
+    with st.expander("OCR quality dashboard", expanded=False):
+        if not report["ocr_files"]:
+            st.caption("No OCR documents are indexed in this collection yet.")
+            return
+        columns = st.columns(5)
+        metrics = [
+            ("OCR files", report["ocr_files"]),
+            ("Average confidence", f"{report['average_confidence']:.2f}%"),
+            ("Needs review", report["low_confidence_files"]),
+            ("Corrected", report["corrected_files"]),
+            ("Language warnings", report["language_warnings"]),
+        ]
+        for column, (label, value) in zip(columns, metrics):
+            with column:
+                st.metric(label, value)
+        if report["languages"]:
+            st.caption("OCR language usage: " + ", ".join(
+                f"{language} ({count})" for language, count in sorted(report["languages"].items())
+            ))
+        for item in report["files"]:
+            status = "Needs review" if item["needs_review"] else "Ready"
+            st.markdown(
+                f"**{item['file_name']}** · {status} · "
+                f"confidence {item['confidence']:.2f}% · "
+                f"languages: {', '.join(item['languages']) or 'unknown'}"
+            )
+            for warning in item["warnings"]:
+                st.warning(warning)
+
+
 def restore_saved_collection_version(collection_name: str, version_id: str) -> bool:
     version_records = load_collection_versions(collection_name)
     selected = next((item for item in version_records if item.get("version_id") == version_id), None)
@@ -5829,6 +5862,7 @@ def main():
             st.markdown("""<div class="status-box">ℹ️ No searchable index for active collection. Upload and process files first.</div>""", unsafe_allow_html=True)
 
         render_file_manager(active_collection)
+        render_ocr_quality_dashboard(active_collection)
         render_version_history(active_collection, can_edit)
         render_comparison_history(active_collection)
 
