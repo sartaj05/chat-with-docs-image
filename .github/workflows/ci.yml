@@ -18,3 +18,12 @@ jobs:
         run: python -m compileall -q app.py chat_with_docs scripts
       - name: Run tests
         run: python -m pytest -q
+      - name: Run offline RAG evaluation gate
+        run: >-
+          python -m scripts.rag_evaluation
+          --dataset evaluation/rag_cases.json
+          --results evaluation/results.example.json
+          --min-retrieval-recall 0.90
+          --min-citation-precision 0.60
+          --min-groundedness 0.60
+          --min-answer-keyword-recall 0.80

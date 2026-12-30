@@ -128,6 +128,14 @@ def evaluate_results(
     return {"summary": summary, "cases": scores}
 
 
+def metric_failures(summary: Dict[str, Any], minimums: Dict[str, float]) -> List[str]:
+    return [
+        f"{metric}={summary.get(metric, 0.0)} is below minimum {minimum}"
+        for metric, minimum in minimums.items()
+        if float(summary.get(metric, 0.0)) < float(minimum)
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Score RAG retrieval and citation results.")
     parser.add_argument(
@@ -139,6 +147,10 @@ def main() -> int:
         "--results",
         help="Path to JSON results produced by an app or evaluation harness.",
     )
+    parser.add_argument("--min-retrieval-recall", type=float, default=None)
+    parser.add_argument("--min-citation-precision", type=float, default=None)
+    parser.add_argument("--min-groundedness", type=float, default=None)
+    parser.add_argument("--min-answer-keyword-recall", type=float, default=None)
     args = parser.parse_args()
     dataset = load_dataset(args.dataset)
     if not args.results:
@@ -151,7 +163,22 @@ def main() -> int:
     results = load_json(args.results)
     if not isinstance(results, list):
         raise ValueError("Evaluation results must be a JSON array.")
-    print(json.dumps(evaluate_results(dataset, results), indent=2))
+    report = evaluate_results(dataset, results)
+    print(json.dumps(report, indent=2))
+    minimums = {
+        metric: value
+        for metric, value in {
+            "retrieval_recall": args.min_retrieval_recall,
+            "citation_precision": args.min_citation_precision,
+            "groundedness": args.min_groundedness,
+            "answer_keyword_recall": args.min_answer_keyword_recall,
+        }.items()
+        if value is not None
+    }
+    failures = metric_failures(report["summary"], minimums)
+    if failures:
+        print("RAG evaluation gate failed: " + "; ".join(failures))
+        return 1
     return 0
 
 

@@ -1,4 +1,4 @@
-from scripts.rag_evaluation import evaluate_results
+from scripts.rag_evaluation import evaluate_results, metric_failures
 from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
@@ -63,6 +63,11 @@ def test_evaluation_reports_retrieval_and_citation_metrics():
     assert report["summary"]["retrieval_recall"] == 1.0
     assert report["summary"]["citation_precision"] == 1.0
     assert report["summary"]["groundedness"] == 1.0
+
+
+def test_rag_metric_gate_reports_regressions():
+    assert metric_failures({"groundedness": 0.5}, {"groundedness": 0.6})
+    assert metric_failures({"groundedness": 0.6}, {"groundedness": 0.6}) == []
 
 
 def test_answer_feedback_is_saved_per_workspace(monkeypatch, tmp_path):
