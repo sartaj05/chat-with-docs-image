@@ -181,6 +181,12 @@ def test_summary_state_is_initialized_for_rerun_persistence():
     assert app.st.session_state.last_summary_result is None
 
 
+def test_comparison_accepts_the_same_supported_formats_as_uploads():
+    assert "tiff" in app.SUPPORTED_UPLOAD_TYPES
+    assert "webp" in app.SUPPORTED_UPLOAD_TYPES
+    assert "bmp" in app.SUPPORTED_UPLOAD_TYPES
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))

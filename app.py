@@ -3898,7 +3898,7 @@ def render_document_comparison():
         )
         new_file = st.file_uploader(
             "Updated document",
-            type=["pdf", "jpg", "jpeg", "png", "docx", "txt", "csv", "xlsx", "pptx"],
+            type=SUPPORTED_UPLOAD_TYPES,
             key="comparison_new_file"
         )
         if st.button("Compare documents", key="compare_documents_button", use_container_width=True):
