@@ -155,6 +155,24 @@ def test_upload_size_validation(monkeypatch):
     assert errors == ["large.txt: maximum file size is 1 MB."]
 
 
+def test_upload_validation_rejects_empty_and_unsupported_files():
+    class UploadedFile:
+        name = "notes.exe"
+        size = 0
+
+    errors = app.validate_uploaded_files([UploadedFile()])
+
+    assert "notes.exe: file is empty." in errors
+    assert any("unsupported file type" in error for error in errors)
+
+
+def test_image_upload_extensions_are_supported_for_ocr():
+    assert app.is_image_upload_name("scan.tiff")
+    assert app.is_image_upload_name("receipt.webp")
+    assert app.is_image_upload_name("photo.bmp")
+    assert not app.is_image_upload_name("notes.pdf")
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))

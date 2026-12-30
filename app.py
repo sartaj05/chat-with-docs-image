@@ -132,6 +132,9 @@ DEFAULT_OLLAMA_CHAT_MODEL = "llama3.2"
 DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
+IMAGE_UPLOAD_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+SUPPORTED_UPLOAD_EXTENSIONS = (".pdf",) + IMAGE_UPLOAD_EXTENSIONS + (".docx", ".txt", ".csv", ".xlsx", ".pptx")
+SUPPORTED_UPLOAD_TYPES = tuple(extension.lstrip(".") for extension in SUPPORTED_UPLOAD_EXTENSIONS)
 durable_storage = DurableStorage()
 ALLOW_DEGRADED_STARTUP = allow_degraded_startup(durable_storage)
 BASIC_MODE = bool(production_configuration_gaps(durable_storage)) and ALLOW_DEGRADED_STARTUP
@@ -2175,10 +2178,21 @@ def validate_uploaded_files(uploaded_files) -> List[str]:
     errors = []
     max_size_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
     for uploaded_file in uploaded_files or []:
+        file_name = os.path.basename(str(getattr(uploaded_file, "name", "") or "")).strip()
         file_size = int(getattr(uploaded_file, "size", 0) or 0)
         if file_size > MAX_UPLOAD_SIZE_BYTES:
-            errors.append(f"{uploaded_file.name}: maximum file size is {max_size_mb} MB.")
+            errors.append(f"{file_name or 'Uploaded file'}: maximum file size is {max_size_mb} MB.")
+        if file_size <= 0:
+            errors.append(f"{file_name or 'Uploaded file'}: file is empty.")
+        extension = os.path.splitext(file_name)[1].lower()
+        if extension not in SUPPORTED_UPLOAD_EXTENSIONS:
+            allowed = ", ".join(SUPPORTED_UPLOAD_TYPES)
+            errors.append(f"{file_name or 'Uploaded file'}: unsupported file type. Allowed: {allowed}.")
     return errors
+
+
+def is_image_upload_name(file_name: str) -> bool:
+    return os.path.splitext(str(file_name or ""))[1].lower() in IMAGE_UPLOAD_EXTENSIONS
 
 
 def persist_uploaded_source(uploaded_file, collection_name: str) -> Optional[str]:
@@ -3086,7 +3100,7 @@ def extract_text_for_comparison(uploaded_file, deadline: float = None) -> str:
     name = uploaded_file.name.lower()
     if name.endswith(".pdf"):
         docs = extract_documents_from_pdfs([uploaded_file], deadline=deadline)
-    elif name.endswith(('.jpg', '.jpeg', '.png')):
+    elif is_image_upload_name(name):
         docs = extract_documents_from_images([uploaded_file], deadline=deadline)
     elif name.endswith(".docx"):
         docs = extract_documents_from_docx([uploaded_file], deadline=deadline)
@@ -3122,7 +3136,7 @@ def extract_comparison_visuals(uploaded_file, max_pages: int = 4):
         uploaded_file.seek(0)
         if name.endswith(".pdf"):
             return convert_from_bytes(uploaded_file.read(), first_page=1, last_page=max_pages)
-        if name.endswith((".jpg", ".jpeg", ".png")):
+        if is_image_upload_name(name):
             return [Image.open(uploaded_file).copy()]
     except Exception:
         return []
@@ -3855,7 +3869,7 @@ def render_document_comparison():
         st.caption("Upload an original and updated file to see a line diff and an AI change summary.")
         old_file = st.file_uploader(
             "Original document",
-            type=["pdf", "jpg", "jpeg", "png", "docx", "txt", "csv", "xlsx", "pptx"],
+            type=SUPPORTED_UPLOAD_TYPES,
             key="comparison_old_file"
         )
         new_file = st.file_uploader(
@@ -4201,7 +4215,7 @@ def main():
         uploaded_files = st.file_uploader(
             "Upload your files",
             accept_multiple_files=True,
-            type=["pdf", "jpg", "jpeg", "png", "docx", "txt", "csv", "xlsx", "pptx"]
+            type=SUPPORTED_UPLOAD_TYPES
         )
 
         if uploaded_files:
