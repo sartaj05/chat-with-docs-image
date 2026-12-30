@@ -242,6 +242,10 @@ def test_low_confidence_ocr_requires_review():
     assert not app.ocr_requires_review(None)
 
 
+def test_summary_templates_include_common_document_workflows():
+    assert {"Legal", "Research", "Finance", "Meeting Notes"}.issubset(app.SUMMARY_TEMPLATES)
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

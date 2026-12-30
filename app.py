@@ -134,6 +134,13 @@ RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 NO_DOCUMENT_ANSWER = "I could not find this information in the uploaded document."
 OCR_REVIEW_THRESHOLD = float(os.getenv("OCR_REVIEW_THRESHOLD", "70"))
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
+SUMMARY_TEMPLATES = {
+    "General": "Create a clear summary",
+    "Legal": "Summarize obligations, rights, deadlines, risks, and clauses that require attention",
+    "Research": "Summarize the research question, methods, findings, limitations, and conclusions",
+    "Finance": "Summarize financial figures, assumptions, changes, risks, and recommended actions",
+    "Meeting Notes": "Summarize decisions, action items, owners, deadlines, and unresolved questions",
+}
 IMAGE_UPLOAD_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 SUPPORTED_UPLOAD_EXTENSIONS = (".pdf",) + IMAGE_UPLOAD_EXTENSIONS + (".docx", ".txt", ".csv", ".xlsx", ".pptx")
 SUPPORTED_UPLOAD_TYPES = tuple(extension.lstrip(".") for extension in SUPPORTED_UPLOAD_EXTENSIONS)
@@ -4659,7 +4666,12 @@ def main():
     with col1:
         with st.expander("📜 Summarize Documents", expanded=True):
             user_topic = st.text_input("Topic optional", placeholder="Example: security, introduction, conclusion")
-            user_instruction = st.text_input("Summary instruction", value="Create a clear summary")
+            summary_template = st.selectbox("Summary template", list(SUMMARY_TEMPLATES))
+            user_instruction = st.text_input(
+                "Summary instruction",
+                value=SUMMARY_TEMPLATES[summary_template],
+                key=f"summary_instruction_{summary_template}",
+            )
             summary_length = st.selectbox("Summary length", ["short", "medium", "long"])
 
             saved_summary = st.session_state.get("last_summary_result")
@@ -4694,6 +4706,7 @@ def main():
                                 "answer": summary,
                                 "source_docs": source_docs,
                                 "summary_length": summary_length,
+                                "template": summary_template,
                             }
                             render_summary_result(st.session_state.last_summary_result, show_success=True)
 
