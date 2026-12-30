@@ -50,7 +50,15 @@ from chat_with_docs.dashboard_memory_suggestions import (
 from chat_with_docs.durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
 from chat_with_docs.healthcheck import allow_degraded_startup, production_configuration_gaps
 from chat_with_docs.job_queue import cancel_document_processing, enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
-from chat_with_docs.connectors import sync_connector_manifest
+from chat_with_docs.connectors import (
+    build_authorization_url,
+    create_pkce_state,
+    exchange_oauth_code,
+    get_oauth_config,
+    oauth_configuration_gaps,
+    sync_connector_manifest,
+    sync_oauth_connector,
+)
 from chat_with_docs.observability import (
     capture_exception,
     extract_usage_metadata,
@@ -782,6 +790,10 @@ def initialize_session_state():
         st.session_state.last_summary_result = None
     if "feedback_submitted" not in st.session_state:
         st.session_state.feedback_submitted = {}
+    if "connector_oauth_pending" not in st.session_state:
+        st.session_state.connector_oauth_pending = None
+    if "connector_oauth_tokens" not in st.session_state:
+        st.session_state.connector_oauth_tokens = {}
 
 
 def render_startup_configuration_status() -> None:
@@ -1278,7 +1290,103 @@ def render_backup_dashboard() -> None:
 
 def render_connector_sync() -> None:
     with st.expander("Cloud document connectors", expanded=False):
-        st.caption("Import a permission-aware manifest from Google Drive, Dropbox, or OneDrive. OAuth adapters can produce this schema without exposing provider tokens to the app.")
+        st.caption(
+            "Connect Google Drive, Dropbox, or OneDrive with OAuth. Only files the provider "
+            "allows the app to read are imported; access tokens stay in this browser session."
+        )
+        provider = st.selectbox(
+            "OAuth provider",
+            ["google_drive", "dropbox", "onedrive"],
+            format_func=lambda value: {
+                "google_drive": "Google Drive",
+                "dropbox": "Dropbox",
+                "onedrive": "OneDrive",
+            }[value],
+            key="connector_oauth_provider",
+        )
+        redirect_uri = os.getenv("CONNECTOR_OAUTH_REDIRECT_URI", "").strip()
+        required_gaps = [
+            item for item in oauth_configuration_gaps(provider)
+            if "optional for PKCE" not in item
+        ]
+        if required_gaps:
+            st.info(
+                "OAuth is not configured for this provider yet. Add: "
+                + ", ".join(required_gaps)
+            )
+        elif not redirect_uri:
+            st.info("Set CONNECTOR_OAUTH_REDIRECT_URI to the exact callback URL registered with the provider.")
+        else:
+            pending = st.session_state.get("connector_oauth_pending")
+            if st.button("Start OAuth authorization", key="start_connector_oauth", use_container_width=True):
+                pkce = create_pkce_state()
+                st.session_state.connector_oauth_pending = {
+                    "provider": provider,
+                    **pkce,
+                }
+                try:
+                    st.session_state.connector_oauth_url = build_authorization_url(
+                        provider,
+                        redirect_uri,
+                        pkce["state"],
+                        pkce["code_challenge"],
+                    )
+                    st.rerun()
+                except ValueError as error:
+                    st.error(str(error))
+            if st.session_state.get("connector_oauth_url"):
+                st.link_button(
+                    f"Open {get_oauth_config(provider).provider.replace('_', ' ').title()} consent screen",
+                    st.session_state.connector_oauth_url,
+                    use_container_width=True,
+                )
+                st.caption("After consent, return to this page and the callback will be exchanged automatically.")
+
+            callback_code = str(st.query_params.get("code", "")).strip()
+            callback_state = str(st.query_params.get("state", "")).strip()
+            if callback_code:
+                pending = st.session_state.get("connector_oauth_pending") or {}
+                if not pending or callback_state != pending.get("state"):
+                    st.error("OAuth callback state did not match this browser session.")
+                else:
+                    try:
+                        token = exchange_oauth_code(
+                            pending["provider"],
+                            callback_code,
+                            redirect_uri,
+                            pending["code_verifier"],
+                        )
+                        st.session_state.connector_oauth_tokens[pending["provider"]] = token
+                        st.session_state.connector_oauth_pending = None
+                        st.session_state.connector_oauth_url = None
+                        st.query_params.clear()
+                        st.success("OAuth connection authorized. You can sync readable files below.")
+                    except (RuntimeError, ValueError) as error:
+                        st.error(f"OAuth authorization failed: {error}")
+
+            access_token = (st.session_state.get("connector_oauth_tokens", {}).get(provider) or {}).get("access_token")
+            collection = st.text_input(
+                "Sync into collection",
+                value=f"{provider}_sync",
+                key="oauth_connector_collection",
+            )
+            if access_token and st.button("Sync authorized connector", key="sync_oauth_connector", use_container_width=True):
+                try:
+                    report = sync_oauth_connector(
+                        provider,
+                        access_token,
+                        get_storage_workspace_id(),
+                        collection,
+                    )
+                    _save_connector_report(report)
+                    st.success(f"OAuth sync imported {len(report['accepted'])} readable files.")
+                    if report["rejected"]:
+                        st.warning(f"Skipped {len(report['rejected'])} items without readable content.")
+                except (RuntimeError, PermissionError, ValueError) as error:
+                    st.error(f"OAuth connector sync failed: {error}")
+
+        st.markdown("**Offline manifest import**")
+        st.caption("Use this when provider OAuth is unavailable or when an external connector exports a reviewed manifest.")
         manifest_file = st.file_uploader("Connector manifest JSON", type=["json"], key="connector_manifest_file")
         if st.button("Sync connector manifest", key="sync_connector_manifest", use_container_width=True):
             if not manifest_file:
@@ -1287,27 +1395,33 @@ def render_connector_sync() -> None:
             try:
                 manifest = json.loads(manifest_file.getvalue().decode("utf-8"))
                 report = sync_connector_manifest(manifest, get_storage_workspace_id())
-                collection_name = sanitize_collection_name(report["collection"])
-                documents = []
-                for item in report["accepted"]:
-                    documents.extend(split_text_with_metadata(item["text"], {
-                        "file_name": item["name"],
-                        "file_type": f"{report['provider']} connector",
-                        "connector_provider": report["provider"],
-                        "connector_id": item["id"],
-                        "connector_permissions": item["permissions"],
-                        "connector_updated_at": item["updated_at"],
-                    }))
-                if documents:
-                    save_documents_json(collection_name, documents)
-                    index_ready = create_faiss_vector_store(collection_name, documents) is not None
-                    st.success(f"Synced {len(report['accepted'])} files into '{collection_name}'. Index ready: {index_ready}.")
+                _save_connector_report(report)
+                if report["accepted"]:
+                    st.success(f"Synced {len(report['accepted'])} files into '{sanitize_collection_name(report['collection'])}'.")
                 else:
                     st.warning("No readable documents were found in the manifest.")
                 if report["rejected"]:
                     st.warning(f"Skipped {len(report['rejected'])} items because read permission or content was missing.")
             except (UnicodeDecodeError, json.JSONDecodeError, PermissionError, ValueError) as error:
                 st.error(f"Connector sync failed: {error}")
+
+
+def _save_connector_report(report: Dict[str, Any]) -> None:
+    """Persist either an OAuth or offline connector report using one path."""
+    collection_name = sanitize_collection_name(report["collection"])
+    documents = []
+    for item in report["accepted"]:
+        documents.extend(split_text_with_metadata(item["text"], {
+            "file_name": item["name"],
+            "file_type": f"{report['provider']} connector",
+            "connector_provider": report["provider"],
+            "connector_id": item["id"],
+            "connector_permissions": item["permissions"],
+            "connector_updated_at": item["updated_at"],
+        }))
+    if documents:
+        save_documents_json(collection_name, documents)
+        create_faiss_vector_store(collection_name, documents)
 
 
 def login_lockout_remaining(username: str) -> int:
