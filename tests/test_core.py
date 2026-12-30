@@ -249,8 +249,6 @@ def test_summary_templates_include_common_document_workflows():
 
 def test_chat_threads_can_be_created_renamed_and_deleted(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "get_collection_path", lambda name: str(tmp_path / name))
-    monkeypatch.setattr(app.durable_storage, "postgres_read_enabled", False)
-    monkeypatch.setattr(app.durable_storage, "postgres_enabled", False)
     app.st.session_state["chat_histories"] = {}
     app.st.session_state["active_chat_threads"] = {}
 

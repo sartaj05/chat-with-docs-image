@@ -53,6 +53,7 @@ def test_migration_files_are_ordered_and_parameterized():
         "001_initial_schema.sql",
         "002_fixed_vector_dimensions.sql",
         "003_workspace_features.sql",
+        "004_chat_threads.sql",
     ]
     assert "{{VECTOR_DIMENSIONS}}" in migration_files[0].read_text(encoding="utf-8")
 
