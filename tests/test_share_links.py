@@ -5,6 +5,7 @@ from chat_with_docs.share_links import (
     create_share_link,
     list_share_links,
     load_shared_document_text,
+    record_share_access,
     resolve_share_token,
     revoke_share_link,
 )
@@ -29,6 +30,7 @@ def test_share_link_is_hashed_expiring_and_revokeable(tmp_path):
         file_name="report.txt",
         documents_path=documents_path,
         expires_in_minutes=60,
+        permission="download",
         base_url="https://example.test",
         now=now,
     )
@@ -37,8 +39,12 @@ def test_share_link_is_hashed_expiring_and_revokeable(tmp_path):
     assert link["url"].startswith("https://example.test?share=")
     assert link["token"] not in raw
     assert resolve_share_token(links_path, link["token"], now=now) is not None
+    assert link["permission"] == "download"
     assert load_shared_document_text(link) == "private body"
     assert list_share_links(links_path, workspace_id="alice")[0]["share_id"] == link["share_id"]
+    assert list_share_links(links_path, workspace_id="alice")[0]["access_count"] == 1
+    assert record_share_access(links_path, link["share_id"], action="download")
+    assert list_share_links(links_path, workspace_id="alice")[0]["access_count"] == 2
     assert resolve_share_token(links_path, link["token"], now=now + timedelta(hours=2)) is None
 
     assert revoke_share_link(links_path, link["share_id"])

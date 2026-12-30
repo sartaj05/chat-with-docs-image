@@ -58,10 +58,14 @@ def create_share_link(
     file_name: str,
     documents_path: str | Path,
     expires_in_minutes: int = 60,
+    permission: str = "view",
     base_url: str = "",
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     minutes = max(5, min(int(expires_in_minutes), 7 * 24 * 60))
+    clean_permission = str(permission or "view").lower()
+    if clean_permission not in {"view", "download"}:
+        raise ValueError("Share permission must be 'view' or 'download'.")
     created_at = now or utc_now()
     token = secrets.token_urlsafe(32)
     record = {
@@ -74,6 +78,10 @@ def create_share_link(
         "created_at": utc_now_iso(created_at),
         "expires_at": utc_now_iso(created_at + timedelta(minutes=minutes)),
         "revoked": False,
+        "permission": clean_permission,
+        "access_count": 0,
+        "last_accessed_at": None,
+        "access_log": [],
     }
     records = _read_records(path)
     records.append(record)
@@ -89,6 +97,7 @@ def resolve_share_token(
     token: str,
     *,
     now: Optional[datetime] = None,
+    record_access: bool = True,
 ) -> Optional[Dict[str, Any]]:
     if not str(token or "").strip():
         return None
@@ -104,8 +113,51 @@ def resolve_share_token(
                 return None
         except (TypeError, ValueError):
             return None
+        if record_access:
+            _record_access_record(path, record["share_id"], now=current)
+            record["access_count"] = int(record.get("access_count", 0) or 0) + 1
+            record["last_accessed_at"] = utc_now_iso(current)
         return record
     return None
+
+
+def _record_access_record(path: str | Path, share_id: str, now: Optional[datetime] = None) -> bool:
+    records = _read_records(path)
+    changed = False
+    accessed_at = utc_now_iso(now)
+    for record in records:
+        if record.get("share_id") != share_id:
+            continue
+        log = record.get("access_log", [])
+        if not isinstance(log, list):
+            log = []
+        log.append({"accessed_at": accessed_at, "action": "view"})
+        record["access_log"] = log[-100:]
+        record["access_count"] = int(record.get("access_count", 0) or 0) + 1
+        record["last_accessed_at"] = accessed_at
+        changed = True
+        break
+    if changed:
+        _write_records(path, records)
+    return changed
+
+
+def record_share_access(path: str | Path, share_id: str, action: str = "view") -> bool:
+    records = _read_records(path)
+    timestamp = utc_now_iso()
+    for record in records:
+        if record.get("share_id") != share_id:
+            continue
+        log = record.get("access_log", [])
+        if not isinstance(log, list):
+            log = []
+        log.append({"accessed_at": timestamp, "action": str(action or "view")})
+        record["access_log"] = log[-100:]
+        record["access_count"] = int(record.get("access_count", 0) or 0) + 1
+        record["last_accessed_at"] = timestamp
+        _write_records(path, records)
+        return True
+    return False
 
 
 def revoke_share_link(path: str | Path, share_id: str) -> bool:

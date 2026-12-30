@@ -97,6 +97,7 @@ from chat_with_docs.share_links import (
     create_share_link,
     list_share_links,
     load_shared_document_text,
+    record_share_access,
     resolve_share_token,
     revoke_share_link,
 )
@@ -2103,7 +2104,12 @@ def get_app_base_url() -> str:
     return "http://localhost:8501"
 
 
-def create_document_share_link(collection_name: str, file_name: str, expires_in_minutes: int) -> Dict[str, Any]:
+def create_document_share_link(
+    collection_name: str,
+    file_name: str,
+    expires_in_minutes: int,
+    permission: str = "view",
+) -> Dict[str, Any]:
     return create_share_link(
         get_share_links_path(),
         workspace_id=get_storage_workspace_id(),
@@ -2111,6 +2117,7 @@ def create_document_share_link(collection_name: str, file_name: str, expires_in_
         file_name=file_name,
         documents_path=get_documents_json_path(collection_name),
         expires_in_minutes=expires_in_minutes,
+        permission=permission,
         base_url=get_app_base_url(),
     )
 
@@ -2134,6 +2141,17 @@ def render_shared_document() -> bool:
     )
     if text:
         st.text_area("Read-only document text", value=text, height=520, disabled=True)
+        if record.get("permission") == "download":
+            if st.download_button(
+                "Download extracted text",
+                data=text.encode("utf-8"),
+                file_name=f"{os.path.basename(record.get('file_name', 'document'))}.txt",
+                mime="text/plain",
+                key=f"shared_download_{record.get('share_id')}",
+            ):
+                record_share_access(get_share_links_path(), record["share_id"], action="download")
+        else:
+            st.caption("This link is view-only; downloading is disabled by the owner.")
     else:
         st.warning("The shared document is no longer available in this workspace.")
     return True
@@ -4896,13 +4914,24 @@ def render_file_manager(collection_name: str):
                     ),
                     key=f"share_duration_{collection_name}_{index}_{file_name}",
                 )
+                share_permission = st.selectbox(
+                    "Permission",
+                    ["view", "download"],
+                    format_func=lambda value: "View only" if value == "view" else "View + download",
+                    key=f"share_permission_{collection_name}_{index}_{file_name}",
+                )
                 if st.button(
                     "Generate expiring link",
                     key=f"share_create_{collection_name}_{index}_{file_name}",
                     use_container_width=True,
                     disabled=not has_permission("view"),
                 ):
-                    share_record = create_document_share_link(collection_name, file_name, share_duration)
+                    share_record = create_document_share_link(
+                        collection_name,
+                        file_name,
+                        share_duration,
+                        share_permission,
+                    )
                     st.session_state[f"share_result_{collection_name}_{file_name}"] = share_record
                     audit_event(
                         "document_share_link_created",
@@ -4920,7 +4949,8 @@ def render_file_manager(collection_name: str):
                         value=share_result["url"],
                         key=f"share_url_{collection_name}_{index}_{file_name}",
                     )
-                    st.caption(f"Expires {share_result['expires_at']}. Anyone with this link can view this file until then.")
+                    permission_label = "view only" if share_result.get("permission") == "view" else "view and download"
+                    st.caption(f"Expires {share_result['expires_at']} · {permission_label}.")
                 active_links = list_share_links(
                     get_share_links_path(),
                     workspace_id=get_storage_workspace_id(),
@@ -4928,7 +4958,12 @@ def render_file_manager(collection_name: str):
                     file_name=file_name,
                 )
                 for link in active_links[:3]:
-                    st.caption(f"Active link · expires {link.get('expires_at', 'unknown time')}")
+                    st.caption(
+                        f"Active link · {link.get('permission', 'view')} · "
+                        f"{link.get('access_count', 0)} views · "
+                        f"last access {link.get('last_accessed_at') or 'never'} · "
+                        f"expires {link.get('expires_at', 'unknown time')}"
+                    )
                     if st.button(
                         "Revoke link",
                         key=f"share_revoke_{collection_name}_{index}_{file_name}_{link['share_id']}",
