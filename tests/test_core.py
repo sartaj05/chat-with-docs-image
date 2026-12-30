@@ -201,6 +201,15 @@ def test_source_anchor_ids_are_stable_between_reruns():
     assert first.startswith("source-1-")
 
 
+def test_document_chat_returns_a_clear_no_source_answer(monkeypatch):
+    monkeypatch.setattr(app, "search_documents", lambda **_: [])
+
+    answer, sources = app.answer_user_question("research", "missing topic", app.SEARCH_CURRENT_COLLECTION)
+
+    assert answer == app.NO_DOCUMENT_ANSWER
+    assert sources == []
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))

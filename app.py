@@ -131,6 +131,7 @@ AI_OLLAMA = "Ollama Offline"
 DEFAULT_OLLAMA_CHAT_MODEL = "llama3.2"
 DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+NO_DOCUMENT_ANSWER = "I could not find this information in the uploaded document."
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
 IMAGE_UPLOAD_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 SUPPORTED_UPLOAD_EXTENSIONS = (".pdf",) + IMAGE_UPLOAD_EXTENSIONS + (".docx", ".txt", ".csv", ".xlsx", ".pptx")
@@ -3014,7 +3015,7 @@ def answer_user_question(
     )
 
     if not docs:
-        return "", []
+        return NO_DOCUMENT_ANSWER, []
 
     try:
         chain = initialize_qa_chain()
@@ -3060,7 +3061,7 @@ def stream_answer_user_question(
         use_reranker=use_reranker
     )
     if not docs:
-        return [], iter(["I could not find this information in the uploaded document."])
+        return [], iter([NO_DOCUMENT_ANSWER])
 
     chat_memory = build_semantic_chat_context(
         history=get_chat_history(collection_name),
