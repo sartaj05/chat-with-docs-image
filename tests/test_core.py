@@ -210,6 +210,19 @@ def test_document_chat_returns_a_clear_no_source_answer(monkeypatch):
     assert sources == []
 
 
+def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
+    monkeypatch.setattr(app, "get_chat_history", lambda _: [{
+        "question": "What is covered?",
+        "answer": "Document extraction is covered.",
+        "search_mode": app.SEARCH_CURRENT_COLLECTION,
+        "sources": [],
+    }])
+
+    pdf_data = app.generate_chat_history_pdf("research")
+
+    assert pdf_data.startswith(b"%PDF")
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))

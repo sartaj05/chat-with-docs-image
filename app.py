@@ -3235,13 +3235,29 @@ Unified diff:
     response = get_chat_model(temperature=0.1).invoke(prompt)
     return getattr(response, "content", str(response))
 
-def generate_pdf_summary(summary):
+def generate_pdf_document(title: str, body: str) -> bytes:
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Arial", size=12)
-    safe_summary = summary.encode("latin-1", "replace").decode("latin-1")
-    pdf.multi_cell(0, 10, txt=safe_summary, align="L")
+    safe_title = str(title).encode("latin-1", "replace").decode("latin-1")
+    safe_body = str(body).encode("latin-1", "replace").decode("latin-1")
+    pdf.set_font("Arial", style="B", size=14)
+    pdf.multi_cell(0, 10, txt=safe_title, align="L")
+    pdf.ln(2)
+    pdf.set_font("Arial", size=11)
+    pdf.multi_cell(0, 8, txt=safe_body, align="L")
     return pdf.output(dest="S").encode("latin1")
+
+
+def generate_pdf_summary(summary):
+    return generate_pdf_document("Document Summary", summary)
+
+
+def generate_chat_history_pdf(collection_name: str) -> bytes:
+    return generate_pdf_document(
+        f"Chat History - {collection_name}",
+        build_chat_history_text(collection_name),
+    )
 
 
 def download_pdf(summary):
@@ -3254,7 +3270,7 @@ def download_chat_history(collection_name: str):
     if not history:
         return
     chat_text = build_chat_history_text(collection_name)
-    col_txt, col_md, col_docx = st.columns(3)
+    col_txt, col_md, col_docx, col_pdf = st.columns(4)
     with col_txt:
         st.download_button(
             label="⬇️ Chat TXT",
@@ -3277,6 +3293,14 @@ def download_chat_history(collection_name: str):
             data=generate_chat_history_docx(collection_name),
             file_name=f"{collection_name}_chat_history.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True
+        )
+    with col_pdf:
+        st.download_button(
+            label="â¬‡ï¸ Chat PDF",
+            data=generate_chat_history_pdf(collection_name),
+            file_name=f"{collection_name}_chat_history.pdf",
+            mime="application/pdf",
             use_container_width=True
         )
 def build_sources_text(source_docs: List[LCDocument]):
