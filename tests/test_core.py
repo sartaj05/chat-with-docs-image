@@ -232,6 +232,10 @@ def test_provider_configuration_reports_missing_gemini_key(monkeypatch):
     assert "GOOGLE_API_KEY" in error
 
 
+def test_file_tags_are_normalized_without_case_duplicates():
+    assert app.normalize_file_tags("Finance, finance,  legal\nLEGAL") == ["Finance", "legal"]
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

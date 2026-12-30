@@ -2130,12 +2130,23 @@ def get_collection_files(collection_name: str) -> List[Dict]:
     return result
 
 
+def normalize_file_tags(tags_text: str) -> List[str]:
+    tags = []
+    seen = set()
+    for raw_tag in re.split(r"[,\n]", str(tags_text or "")):
+        tag = raw_tag.strip()
+        key = tag.casefold()
+        if tag and key not in seen:
+            seen.add(key)
+            tags.append(tag)
+    return tags
+
+
 def update_file_metadata(collection_name: str, file_name: str, category: str, tags_text: str):
     registry = load_file_metadata(collection_name)
-    tags = [tag.strip() for tag in re.split(r"[,\n]", tags_text) if tag.strip()]
     registry[file_name] = {
         "category": category if category in FILE_CATEGORIES else "Uncategorized",
-        "tags": list(dict.fromkeys(tags))
+        "tags": normalize_file_tags(tags_text)
     }
     save_file_metadata(collection_name, registry)
 
