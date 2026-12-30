@@ -10,6 +10,7 @@ import difflib
 import hashlib
 import secrets
 import sqlite3
+import smtplib
 import time
 from pathlib import PurePosixPath
 from datetime import datetime
@@ -108,6 +109,13 @@ from chat_with_docs.notifications import (
     mark_notification_read,
     unread_count,
 )
+from chat_with_docs.notification_preferences import (
+    load_preferences,
+    save_preferences,
+    send_notification_email,
+    smtp_configured,
+    should_notify,
+)
 from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
 from chat_with_docs.indexing_cache import CachedEmbeddings, cache_namespace
 from chat_with_docs.connector_scheduler import (
@@ -163,6 +171,7 @@ SHARE_LINKS_JSON = "share_links.json"
 NOTIFICATIONS_JSON = "notifications.json"
 MODEL_USAGE_JSON = "model_usage.json"
 CONNECTOR_SYNC_STATE_JSON = "connector_sync_state.json"
+NOTIFICATION_PREFERENCES_JSON = "notification_preferences.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1472,6 +1481,43 @@ def render_notification_center() -> None:
     count = unread_count(get_notifications_path(), username, workspace_id)
     label = f"Notifications ({count} unread)" if count else "Notifications"
     with st.expander(label, expanded=False):
+        preferences = load_preferences(get_notification_preferences_path(), username)
+        with st.container(border=True):
+            st.markdown("**Notification preferences**")
+            mentions_enabled = st.checkbox(
+                "Notify me about @mentions",
+                value=preferences.get("mentions_enabled", True),
+                key="notification_mentions_enabled",
+            )
+            job_failures_enabled = st.checkbox(
+                "Notify me about failed processing jobs",
+                value=preferences.get("job_failures_enabled", True),
+                key="notification_job_failures_enabled",
+            )
+            email_enabled = st.checkbox(
+                "Send email alerts when SMTP is configured",
+                value=preferences.get("email_enabled", False),
+                key="notification_email_enabled",
+            )
+            email_address = st.text_input(
+                "Alert email address",
+                value=preferences.get("email", ""),
+                key="notification_email_address",
+            )
+            if st.button("Save notification preferences", key="save_notification_preferences", use_container_width=True):
+                save_preferences(
+                    get_notification_preferences_path(),
+                    username,
+                    {
+                        "mentions_enabled": mentions_enabled,
+                        "job_failures_enabled": job_failures_enabled,
+                        "email_enabled": email_enabled,
+                        "email": email_address,
+                    },
+                )
+                st.success("Notification preferences saved.")
+            if email_enabled and not smtp_configured():
+                st.caption("SMTP is not configured, so email remains disabled until SMTP_HOST and SMTP_FROM are set.")
         notifications = list_notifications(
             get_notifications_path(),
             recipient=username,
@@ -2071,6 +2117,10 @@ def get_connector_sync_state_path() -> str:
     return os.path.join(get_workspace_root(), CONNECTOR_SYNC_STATE_JSON)
 
 
+def get_notification_preferences_path() -> str:
+    return os.path.join(APP_DATA_DIR, NOTIFICATION_PREFERENCES_JSON)
+
+
 def notify_workspace(
     recipient: str,
     kind: str,
@@ -2078,7 +2128,9 @@ def notify_workspace(
     body: str = "",
     dedupe_key: str = "",
 ) -> Dict[str, Any]:
-    return add_notification(
+    if not should_notify(get_notification_preferences_path(), recipient, kind):
+        return {"suppressed": True, "recipient": recipient, "kind": kind}
+    notification = add_notification(
         get_notifications_path(),
         recipient=recipient,
         workspace_id=get_storage_workspace_id(),
@@ -2087,6 +2139,14 @@ def notify_workspace(
         body=body,
         dedupe_key=dedupe_key,
     )
+    preferences = load_preferences(get_notification_preferences_path(), recipient)
+    if preferences.get("email_enabled") and preferences.get("email") and smtp_configured():
+        try:
+            send_notification_email(preferences["email"], title, body)
+        except (OSError, smtplib.SMTPException):
+            # In-app delivery remains successful when SMTP is temporarily down.
+            pass
+    return notification
 
 
 def get_app_base_url() -> str:
