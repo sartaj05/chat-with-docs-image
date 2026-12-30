@@ -106,6 +106,7 @@ from chat_with_docs.notifications import (
     mark_notification_read,
     unread_count,
 )
+from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
 
 load_dotenv()
 initialize_observability("web")
@@ -151,6 +152,7 @@ BOOKMARKS_JSON = "bookmarks.json"
 COMMENTS_JSON = "workspace_comments.json"
 SHARE_LINKS_JSON = "share_links.json"
 NOTIFICATIONS_JSON = "notifications.json"
+MODEL_USAGE_JSON = "model_usage.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -193,6 +195,15 @@ def record_model_usage_event(
         latency_ms=latency_ms,
         status=status,
     )
+    if st.session_state.get("authenticated_user"):
+        try:
+            append_model_usage(
+                os.path.join(get_workspace_root(), MODEL_USAGE_JSON),
+                usage_record,
+            )
+        except OSError:
+            # Usage tracking must never make an AI response fail.
+            pass
     context = get_observability_context()
     try:
         durable_storage.save_model_usage(
@@ -1071,6 +1082,38 @@ def render_quota_status() -> None:
         st.caption(f"Quota: {format_quota_usage(usage, QuotaConfig.from_env())}")
     except DurableStorageError as error:
         st.caption(f"Quota status unavailable: {error}")
+
+
+def get_workspace_usage() -> Dict[str, Any]:
+    if durable_storage.postgres_read_enabled and st.session_state.get("active_workspace_id"):
+        try:
+            return durable_storage.get_workspace_usage(get_storage_workspace_id())
+        except DurableStorageError:
+            pass
+    return calculate_local_usage(get_workspace_root())
+
+
+def render_workspace_usage_dashboard() -> None:
+    with st.expander("Workspace usage dashboard", expanded=False):
+        usage = get_workspace_usage()
+        storage_mb = float(usage.get("storage_bytes", 0) or 0) / (1024 * 1024)
+        cost = float(usage.get("gemini_cost_usd_month", 0) or 0)
+        columns = st.columns(5)
+        metrics = [
+            ("Storage", f"{storage_mb:.2f} MB"),
+            ("Files", str(int(usage.get("files", 0) or 0))),
+            ("Chunks", str(int(usage.get("document_chunks", 0) or 0))),
+            ("Pages", str(int(usage.get("pages", 0) or 0))),
+            ("AI cost this month", f"${cost:.4f}"),
+        ]
+        for column, (label, value) in zip(columns, metrics):
+            with column:
+                st.metric(label, value)
+        st.caption(
+            f"Collections: {int(usage.get('collections', 0) or 0)} · "
+            f"Active queue jobs: {int(usage.get('active_jobs', 0) or 0)} · "
+            f"AI requests this month: {int(usage.get('model_requests_month', 0) or 0)}"
+        )
 
 
 def set_user_role(username: str, role: str, actor: str = None) -> Tuple[bool, str]:
@@ -5214,6 +5257,7 @@ def main():
         render_backup_dashboard()
         render_connector_sync()
         render_security_controls()
+        render_workspace_usage_dashboard()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":
             st.caption(
