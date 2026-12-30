@@ -19,3 +19,4 @@ info.txt
 .streamlit/secrets.toml
 .venv
 portfolio_screenshot_work/
+project_artifacts/
