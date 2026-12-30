@@ -127,6 +127,7 @@ from chat_with_docs.metadata_migrations import (
     normalize_search_filters,
 )
 from chat_with_docs.system_settings import load_system_settings, save_system_settings
+from chat_with_docs.ui_theme import RESPONSIVE_CSS, theme_css
 from chat_with_docs.connector_scheduler import (
     get_sync_schedule,
     mark_sync_completed,
@@ -800,6 +801,8 @@ def apply_custom_css():
         """,
         unsafe_allow_html=True
     )
+    st.markdown(theme_css(st.session_state.get("theme", "light")), unsafe_allow_html=True)
+    st.markdown(RESPONSIVE_CSS, unsafe_allow_html=True)
 
 
 def initialize_session_state():
@@ -850,6 +853,8 @@ def initialize_session_state():
         st.session_state.last_summary_result = None
     if "feedback_submitted" not in st.session_state:
         st.session_state.feedback_submitted = {}
+    if "theme" not in st.session_state:
+        st.session_state.theme = "light"
     if "connector_oauth_pending" not in st.session_state:
         st.session_state.connector_oauth_pending = None
     if "connector_oauth_tokens" not in st.session_state:
@@ -5658,6 +5663,17 @@ def render_search_filters():
 
 def render_ai_settings():
     with st.expander("⚙️ AI Provider & Ranking", expanded=False):
+        selected_theme = st.radio(
+            "Theme",
+            ["light", "dark"],
+            index=0 if st.session_state.get("theme", "light") == "light" else 1,
+            format_func=lambda value: "Light" if value == "light" else "Dark",
+            horizontal=True,
+            key="theme_selector",
+        )
+        if selected_theme != st.session_state.get("theme", "light"):
+            st.session_state.theme = selected_theme
+            st.rerun()
         provider = st.radio(
             "AI provider",
             [AI_GEMINI, AI_OLLAMA],
