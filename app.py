@@ -1905,28 +1905,43 @@ def get_ai_provider() -> str:
     return st.session_state.get("ai_provider", AI_GEMINI)
 
 
+def get_provider_configuration_error(provider: Optional[str] = None) -> Optional[str]:
+    selected_provider = provider or get_ai_provider()
+    if selected_provider == AI_OLLAMA:
+        if OllamaEmbeddings is None or ChatOllama is None:
+            return "Ollama support is not installed. Install langchain-ollama and run Ollama locally."
+        return None
+    if not api_key:
+        return "GOOGLE_API_KEY is missing. Configure the key or select Ollama Offline."
+    return None
+
+
 def get_embeddings():
     if get_ai_provider() == AI_OLLAMA:
-        if OllamaEmbeddings is None:
-            raise RuntimeError("Ollama support is not installed. Install langchain-ollama and run Ollama locally.")
+        provider_error = get_provider_configuration_error()
+        if provider_error:
+            raise RuntimeError(provider_error)
         return OllamaEmbeddings(
             model=st.session_state.get("ollama_embedding_model", DEFAULT_OLLAMA_EMBEDDING_MODEL)
         )
-    if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is missing. Select Ollama Offline or configure Gemini.")
+    provider_error = get_provider_configuration_error()
+    if provider_error:
+        raise RuntimeError(provider_error)
     return GeminiEmbeddings(model="gemini-embedding-001", api_key=api_key)
 
 
 def get_chat_model(temperature: float = 0.2):
     if get_ai_provider() == AI_OLLAMA:
-        if ChatOllama is None:
-            raise RuntimeError("Ollama support is not installed. Install langchain-ollama and run Ollama locally.")
+        provider_error = get_provider_configuration_error()
+        if provider_error:
+            raise RuntimeError(provider_error)
         return ChatOllama(
             model=st.session_state.get("ollama_chat_model", DEFAULT_OLLAMA_CHAT_MODEL),
             temperature=temperature
         )
-    if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is missing. Configure the key or select Ollama Offline.")
+    provider_error = get_provider_configuration_error()
+    if provider_error:
+        raise RuntimeError(provider_error)
     return GeminiChatModel(
         model="gemini-2.5-flash",
         temperature=temperature,
@@ -3905,6 +3920,11 @@ def render_ai_settings():
     with st.expander("⚙️ AI Provider & Ranking", expanded=False):
         provider = st.radio("AI provider", [AI_GEMINI, AI_OLLAMA], key="provider_radio")
         st.session_state.ai_provider = provider
+        provider_error = get_provider_configuration_error(provider)
+        if provider_error:
+            st.warning(provider_error)
+        else:
+            st.success(f"{provider} is configured for this session.")
         if provider == AI_OLLAMA:
             st.session_state.ollama_chat_model = st.text_input(
                 "Ollama chat model",

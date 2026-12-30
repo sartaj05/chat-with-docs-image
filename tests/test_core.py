@@ -224,6 +224,14 @@ def test_authentication_boundary_clears_workspace_cached_results():
     assert app.st.session_state.active_collection == app.DEFAULT_COLLECTION
 
 
+def test_provider_configuration_reports_missing_gemini_key(monkeypatch):
+    monkeypatch.setattr(app, "api_key", None)
+
+    error = app.get_provider_configuration_error(app.AI_GEMINI)
+
+    assert "GOOGLE_API_KEY" in error
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",
