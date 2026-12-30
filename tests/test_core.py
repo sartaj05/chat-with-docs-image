@@ -282,6 +282,17 @@ def test_local_password_can_be_changed_after_current_password_verification(monke
     assert app.verify_password("new-password", app.load_users()["alice"]["password_hash"])
 
 
+def test_backup_reports_include_verification_status(tmp_path):
+    backup_path = tmp_path / "backup.zip"
+    with zipfile.ZipFile(backup_path, "w") as archive:
+        archive.writestr("documents.json", "[]")
+
+    reports = app.list_backup_reports(str(tmp_path))
+
+    assert reports[0]["valid"] is True
+    assert reports[0]["file_name"] == "backup.zip"
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

@@ -1260,6 +1260,21 @@ def render_account_security() -> None:
             (st.success if success else st.error)(message)
 
 
+def render_backup_dashboard() -> None:
+    with st.expander("Backup & restore status", expanded=False):
+        reports = list_backup_reports()
+        if not reports:
+            st.caption("No ZIP backups found for this workspace.")
+            return
+        for report in reports[:10]:
+            size_mb = report.get("size_bytes", 0) / (1024 * 1024)
+            label = f"{report['file_name']} · {size_mb:.2f} MB · {report.get('modified_at', 'unknown time')}"
+            if report.get("valid"):
+                st.success(f"Verified: {label} · {report.get('file_count', 0)} files")
+            else:
+                st.error(f"Verification failed: {label} · {report.get('error', 'invalid archive')}")
+
+
 def login_lockout_remaining(username: str) -> int:
     security = get_user_security(username)
     locked_until = security.get("locked_until")
@@ -1589,6 +1604,30 @@ def ensure_collections_dir():
 
 def ensure_backups_dir():
     os.makedirs(get_backups_dir(), exist_ok=True)
+
+
+def list_backup_reports(backup_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+    directory = backup_dir or get_backups_dir()
+    if not os.path.isdir(directory):
+        return []
+    reports = []
+    for file_name in sorted(os.listdir(directory), reverse=True):
+        if not file_name.lower().endswith(".zip"):
+            continue
+        path = os.path.join(directory, file_name)
+        try:
+            verification = verify_backup(path)
+            stat = os.stat(path)
+            reports.append({
+                "file_name": file_name,
+                "path": path,
+                "size_bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+                **verification,
+            })
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            reports.append({"file_name": file_name, "path": path, "valid": False, "error": str(error)})
+    return reports
 
 
 def get_collection_path(collection_name: str) -> str:
@@ -4523,6 +4562,7 @@ def main():
         render_workspace_selector()
         render_workspace_collaboration()
         render_account_security()
+        render_backup_dashboard()
         render_security_controls()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":
