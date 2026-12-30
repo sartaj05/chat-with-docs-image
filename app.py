@@ -2769,6 +2769,75 @@ def delete_collection_file(collection_name: str, file_name: str) -> bool:
     return rebuild_collection_index(collection_name)
 
 
+def delete_collection_files(collection_name: str, file_names: Sequence[str]) -> int:
+    """Delete a set of indexed files and rebuild the collection once."""
+    selected = {str(name) for name in file_names if str(name).strip()}
+    if not selected:
+        return 0
+    documents = load_documents_json(collection_name)
+    remaining = [doc for doc in documents if doc.metadata.get("file_name") not in selected]
+    deleted = len(documents) - len(remaining)
+    if not deleted:
+        return 0
+    if durable_storage.postgres_enabled:
+        for file_name in selected:
+            durable_storage.delete_file_objects(get_storage_workspace_id(), collection_name, file_name)
+    save_documents_json(collection_name, remaining, version_reason="batch-delete")
+    registry = load_file_metadata(collection_name)
+    for file_name in selected:
+        registry.pop(file_name, None)
+    save_file_metadata(collection_name, registry)
+    rebuild_collection_index(collection_name)
+    return deleted
+
+
+def export_selected_files_bytes(collection_name: str, file_names: Sequence[str]) -> Tuple[bytes, str]:
+    """Create a portable text ZIP for a selected set of indexed files."""
+    selected = {str(name) for name in file_names}
+    documents = load_documents_json(collection_name)
+    grouped: Dict[str, List[str]] = {}
+    for document in documents:
+        file_name = str(document.metadata.get("file_name", "Unknown"))
+        if file_name in selected:
+            grouped.setdefault(file_name, []).append(document.page_content)
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for file_name, parts in sorted(grouped.items()):
+            archive.writestr(f"{os.path.basename(file_name)}.txt", "\n\n".join(parts))
+    safe_collection = sanitize_collection_name(collection_name) or "collection"
+    return output.getvalue(), f"{safe_collection}_selected_files.zip"
+
+
+def summarize_selected_files(
+    collection_name: str,
+    file_names: Sequence[str],
+    instruction: str,
+    summary_length: str = "medium",
+) -> Tuple[str, List[LCDocument]]:
+    selected = {str(name) for name in file_names}
+    documents = [
+        document for document in load_documents_json(collection_name)
+        if document.metadata.get("file_name") in selected
+    ]
+    if not documents:
+        return "", []
+    length_mapping = {
+        "short": "Write a short summary with only the most important points.",
+        "medium": "Write a medium-length summary with key points and useful details.",
+        "long": "Write a detailed summary with important explanations and structure.",
+    }
+    chain = initialize_summary_chain()
+    response = chain(
+        {
+            "input_documents": prepare_citation_documents(documents),
+            "instruction": instruction,
+            "summary_length_instruction": length_mapping.get(summary_length, length_mapping["medium"]),
+        },
+        return_only_outputs=True,
+    )
+    return response.get("output_text", ""), documents
+
+
 def rename_collection_file(collection_name: str, old_name: str, new_name: str) -> bool:
     new_name = os.path.basename(new_name.strip())
     if not new_name or new_name == old_name:
@@ -4263,6 +4332,99 @@ def render_file_manager(collection_name: str):
             st.info("No indexed files in this collection yet.")
             return
         st.caption("Manage individual files without deleting the whole collection.")
+        file_names = [item["file_name"] for item in files]
+        batch_selected = st.multiselect(
+            "Select files for batch operation",
+            file_names,
+            key=f"batch_selected_files_{collection_name}",
+        )
+        batch_action = st.selectbox(
+            "Batch action",
+            ["Reindex", "Export ZIP", "Summarize", "Delete"],
+            key=f"batch_action_{collection_name}",
+        )
+        batch_instruction = ""
+        if batch_action == "Summarize":
+            batch_instruction = st.text_input(
+                "Batch summary instruction",
+                value="Summarize the selected documents and highlight key actions.",
+                key=f"batch_summary_instruction_{collection_name}",
+            )
+        if st.button(
+            "Apply batch action",
+            key=f"apply_batch_action_{collection_name}",
+            use_container_width=True,
+            disabled=not has_permission("edit"),
+        ):
+            if not batch_selected:
+                st.warning("Select at least one file first.")
+            elif batch_action == "Delete":
+                if not has_permission("delete"):
+                    st.error("You do not have permission to delete files.")
+                else:
+                    deleted_count = delete_collection_files(collection_name, batch_selected)
+                    audit_event(
+                        "batch_files_deleted",
+                        target=collection_name,
+                        details={"files": batch_selected, "count": deleted_count},
+                    )
+                    st.success(f"Deleted {deleted_count} selected file(s) and rebuilt the index.")
+                    st.rerun()
+            elif batch_action == "Reindex":
+                if rebuild_collection_index(collection_name):
+                    audit_event("batch_files_reindexed", target=collection_name, details={"files": batch_selected})
+                    st.success(f"Reindexed {len(batch_selected)} selected file(s) in the collection index.")
+                else:
+                    st.error("Batch reindex failed.")
+            elif batch_action == "Export ZIP":
+                payload, file_name = export_selected_files_bytes(collection_name, batch_selected)
+                st.session_state[f"batch_export_{collection_name}"] = {"data": payload, "file_name": file_name}
+                audit_event("batch_files_exported", target=collection_name, details={"files": batch_selected})
+                st.success("Selected files are ready to download.")
+            elif batch_action == "Summarize":
+                if not batch_instruction.strip():
+                    st.warning("Enter a summary instruction first.")
+                else:
+                    try:
+                        summary, summary_docs = summarize_selected_files(
+                            collection_name,
+                            batch_selected,
+                            batch_instruction,
+                        )
+                        st.session_state[f"batch_summary_{collection_name}"] = {
+                            "answer": summary,
+                            "files": batch_selected,
+                            "source_docs": summary_docs,
+                        }
+                        audit_event("batch_files_summarized", target=collection_name, details={"files": batch_selected})
+                    except Exception as error:
+                        capture_exception(error, operation="batch_summary", collection_name=collection_name)
+                        st.error(f"Batch summary failed: {error}")
+
+        batch_export = st.session_state.get(f"batch_export_{collection_name}")
+        if batch_export:
+            st.download_button(
+                "Download selected files ZIP",
+                data=batch_export["data"],
+                file_name=batch_export["file_name"],
+                mime="application/zip",
+                key=f"download_batch_export_{collection_name}",
+                use_container_width=True,
+            )
+        batch_summary = st.session_state.get(f"batch_summary_{collection_name}")
+        if batch_summary and batch_summary.get("answer"):
+            st.markdown("### Batch summary")
+            st.write(batch_summary["answer"])
+            st.caption("Selected files: " + ", ".join(batch_summary.get("files", [])))
+            st.download_button(
+                "Download batch summary TXT",
+                data=batch_summary["answer"].encode("utf-8"),
+                file_name=f"{sanitize_collection_name(collection_name)}_batch_summary.txt",
+                mime="text/plain",
+                key=f"download_batch_summary_{collection_name}",
+                use_container_width=True,
+            )
+        st.divider()
         for index, item in enumerate(files):
             file_name = item["file_name"]
             ocr_note = ""
