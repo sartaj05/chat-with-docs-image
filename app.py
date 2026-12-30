@@ -163,6 +163,10 @@ DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 NO_DOCUMENT_ANSWER = "I could not find this information in the uploaded document."
 OCR_REVIEW_THRESHOLD = float(os.getenv("OCR_REVIEW_THRESHOLD", "70"))
+OCR_LANGUAGE_OPTIONS = [
+    "eng", "hin", "ben", "spa", "fra", "deu", "por", "rus", "ara", "jpn", "chi_sim",
+]
+DEFAULT_OCR_LANGUAGES = ["eng"]
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
 SUMMARY_TEMPLATES = {
     "General": "Create a clear summary",
@@ -845,6 +849,42 @@ def render_startup_configuration_status() -> None:
 
 def render_security_metadata() -> None:
     st.markdown(security_metadata_html(), unsafe_allow_html=True)
+
+
+def get_configured_ocr_languages() -> List[str]:
+    configured = st.session_state.get("ocr_languages")
+    if configured is None:
+        configured = os.getenv("OCR_LANGUAGES", "eng")
+    if isinstance(configured, str):
+        configured = re.split(r"[+,\s]+", configured)
+    languages = []
+    for language in configured or DEFAULT_OCR_LANGUAGES:
+        clean = str(language).strip()
+        if clean and clean not in languages:
+            languages.append(clean)
+    return languages or list(DEFAULT_OCR_LANGUAGES)
+
+
+def get_ocr_language_status(languages: Optional[Sequence[str]] = None) -> Tuple[List[str], List[str]]:
+    requested = list(languages or get_configured_ocr_languages())
+    try:
+        installed = set(pytesseract.get_languages(config=""))
+    except Exception:
+        installed = set()
+    available = [language for language in requested if language in installed]
+    missing = [language for language in requested if language not in installed]
+    if not available and "eng" in installed:
+        available = ["eng"]
+    if not available:
+        available = [requested[0] if requested else "eng"]
+    return available, missing
+
+
+def get_ocr_language_warning(languages: Optional[Sequence[str]] = None) -> str:
+    _, missing = get_ocr_language_status(languages)
+    if not missing:
+        return ""
+    return "OCR language pack(s) not installed: " + ", ".join(missing) + "."
 
 
 def hash_password(password: str, salt: bytes = None) -> str:
@@ -2711,6 +2751,8 @@ def get_collection_files(collection_name: str) -> List[Dict]:
                 "preview": doc.page_content[:1800],
                 "ocr_confidence": doc.metadata.get("ocr_confidence"),
                 "ocr_table_rows": doc.metadata.get("ocr_table_rows", []),
+                "ocr_languages": doc.metadata.get("ocr_languages", []),
+                "ocr_language_warning": doc.metadata.get("ocr_language_warning", ""),
                 "connector_provider": doc.metadata.get("connector_provider", "local"),
                 "connector_updated_at": doc.metadata.get("connector_updated_at", ""),
             }
@@ -3054,10 +3096,12 @@ def check_processing_deadline(deadline: float):
         )
 
 
-def layout_aware_ocr_details(image) -> Tuple[str, float, List[List[str]]]:
+def layout_aware_ocr_details(image, languages: Optional[Sequence[str]] = None) -> Tuple[str, float, List[List[str]]]:
     """Return ordered OCR text, mean confidence, and heuristic table rows."""
+    available_languages, _ = get_ocr_language_status(languages)
+    language = "+".join(available_languages)
     try:
-        data = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
+        data = pytesseract.image_to_data(image, lang=language, output_type=pytesseract.Output.DICT)
         grouped = {}
         confidences = []
         for index, text in enumerate(data.get("text", [])):
@@ -3101,19 +3145,26 @@ def layout_aware_ocr_details(image) -> Tuple[str, float, List[List[str]]]:
         mean_confidence = sum(confidences) / len(confidences) if confidences else 0.0
         return "\n".join(lines), round(mean_confidence, 2), table_rows
     except Exception:
-        return pytesseract.image_to_string(image), 0.0, []
+        return pytesseract.image_to_string(image, lang=language), 0.0, []
 
 
 def layout_aware_ocr(image) -> str:
-    return layout_aware_ocr_details(image)[0]
+    return layout_aware_ocr_details(image, get_configured_ocr_languages())[0]
 
 
-def extract_ocr_text(image, layout_aware: Optional[bool] = None) -> Tuple[str, bool, float, List[List[str]]]:
+def extract_ocr_text(
+    image,
+    layout_aware: Optional[bool] = None,
+    languages: Optional[Sequence[str]] = None,
+) -> Tuple[str, bool, float, List[List[str]]]:
     use_layout = st.session_state.get("layout_aware_ocr", False) if layout_aware is None else layout_aware
+    selected_languages = list(languages or get_configured_ocr_languages())
+    available_languages, _ = get_ocr_language_status(selected_languages)
+    language = "+".join(available_languages)
     if use_layout:
-        text, confidence, table_rows = layout_aware_ocr_details(image)
+        text, confidence, table_rows = layout_aware_ocr_details(image, selected_languages)
         return text, True, confidence, table_rows
-    return pytesseract.image_to_string(image), False, 0.0, []
+    return pytesseract.image_to_string(image, lang=language), False, 0.0, []
 
 
 def extract_documents_from_pdfs(
@@ -3122,6 +3173,8 @@ def extract_documents_from_pdfs(
     layout_aware: Optional[bool] = None,
 ) -> List[LCDocument]:
     documents = []
+    ocr_languages = get_configured_ocr_languages()
+    ocr_language_warning = get_ocr_language_warning(ocr_languages)
     for pdf in pdf_docs:
         try:
             check_processing_deadline(deadline)
@@ -3144,7 +3197,11 @@ def extract_documents_from_pdfs(
                 for page_index, image in enumerate(images, start=1):
                     if page_index not in pages_needing_ocr:
                         continue
-                    scanned_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image, layout_aware)
+                    scanned_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(
+                        image,
+                        layout_aware,
+                        ocr_languages,
+                    )
                     if scanned_text.strip():
                         documents.extend(split_text_with_metadata(scanned_text, {
                             "file_name": pdf.name,
@@ -3152,7 +3209,9 @@ def extract_documents_from_pdfs(
                             "page": page_index,
                             "layout_ocr": used_layout_ocr,
                             "ocr_confidence": ocr_confidence,
-                            "ocr_table_rows": ocr_table_rows
+                            "ocr_table_rows": ocr_table_rows,
+                            "ocr_languages": ocr_languages,
+                            "ocr_language_warning": ocr_language_warning,
                         }))
         except Exception as e:
             st.error(f"Error extracting PDF text from {pdf.name}: {e}")
@@ -3165,18 +3224,26 @@ def extract_documents_from_images(
     layout_aware: Optional[bool] = None,
 ) -> List[LCDocument]:
     documents = []
+    ocr_languages = get_configured_ocr_languages()
+    ocr_language_warning = get_ocr_language_warning(ocr_languages)
     for image_file in image_docs:
         try:
             check_processing_deadline(deadline)
             image = Image.open(image_file)
-            image_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(image, layout_aware)
+            image_text, used_layout_ocr, ocr_confidence, ocr_table_rows = extract_ocr_text(
+                image,
+                layout_aware,
+                ocr_languages,
+            )
             if image_text.strip():
                 documents.extend(split_text_with_metadata(image_text, {
                     "file_name": image_file.name,
                     "file_type": "Image OCR",
                     "layout_ocr": used_layout_ocr,
                     "ocr_confidence": ocr_confidence,
-                    "ocr_table_rows": ocr_table_rows
+                    "ocr_table_rows": ocr_table_rows,
+                    "ocr_languages": ocr_languages,
+                    "ocr_language_warning": ocr_language_warning,
                 }))
         except Exception as e:
             st.error(f"Error extracting image text from {image_file.name}: {e}")
@@ -4566,6 +4633,10 @@ def render_file_manager(collection_name: str):
             if item.get("ocr_table_rows"):
                 ocr_note += f" · {len(item['ocr_table_rows'])} table-like rows"
             st.markdown(f"**{file_name}** · {item['file_type']} · {item['chunks']} chunks{ocr_note}")
+            if item.get("ocr_languages"):
+                st.caption("OCR languages: " + ", ".join(item["ocr_languages"]))
+            if item.get("ocr_language_warning"):
+                st.warning(item["ocr_language_warning"])
             if ocr_requires_review(item.get("ocr_confidence")):
                 with st.expander(f"Review low-confidence OCR ({item['ocr_confidence']}%)", expanded=False):
                     corrected_text = st.text_area(
@@ -5018,6 +5089,21 @@ def render_ai_settings():
             key="layout_ocr_checkbox",
             help="Preserve detected OCR block, paragraph, and line order for scanned PDFs and images. Reindex after changing it."
         )
+        selected_ocr_languages = st.multiselect(
+            "OCR languages",
+            OCR_LANGUAGE_OPTIONS,
+            default=[
+                language for language in get_configured_ocr_languages()
+                if language in OCR_LANGUAGE_OPTIONS
+            ] or list(DEFAULT_OCR_LANGUAGES),
+            format_func=lambda value: f"{value} (Tesseract language pack)",
+            key="ocr_language_selector",
+            help="Install selected Tesseract language packs on the host before reindexing.",
+        )
+        st.session_state.ocr_languages = selected_ocr_languages or list(DEFAULT_OCR_LANGUAGES)
+        language_warning = get_ocr_language_warning(st.session_state.ocr_languages)
+        if language_warning:
+            st.warning(language_warning + " OCR will use available packs and mark the document metadata.")
         st.session_state.use_reranker = st.checkbox(
             "Use ML reranking",
             value=st.session_state.get("use_reranker", False),
