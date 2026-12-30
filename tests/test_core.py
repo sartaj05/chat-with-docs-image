@@ -210,6 +210,20 @@ def test_document_chat_returns_a_clear_no_source_answer(monkeypatch):
     assert sources == []
 
 
+def test_authentication_boundary_clears_workspace_cached_results():
+    app.st.session_state["chat_histories"] = {"private": [{"answer": "old"}]}
+    app.st.session_state["last_rag_result"] = {"answer": "old"}
+    app.st.session_state["last_summary_result"] = {"answer": "old"}
+    app.st.session_state["active_collection"] = "private"
+
+    app.set_authenticated_user("alice", "local")
+
+    assert app.st.session_state.chat_histories == {}
+    assert app.st.session_state.last_rag_result is None
+    assert app.st.session_state.last_summary_result is None
+    assert app.st.session_state.active_collection == app.DEFAULT_COLLECTION
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

@@ -1226,6 +1226,7 @@ def set_authenticated_user(
     email: str = None,
     display_name: str = None,
 ) -> None:
+    reset_workspace_session_state()
     st.session_state.authenticated_user = sanitize_collection_name(username)
     st.session_state.auth_source = source
     st.session_state.auth_subject = subject or f"{source}:{st.session_state.authenticated_user}"
@@ -1238,6 +1239,15 @@ def set_authenticated_user(
     st.session_state.auth_notice = None
 
 
+def reset_workspace_session_state() -> None:
+    """Clear cached workspace results whenever the authenticated identity changes."""
+    st.session_state.chat_histories = {}
+    st.session_state.last_rag_result = None
+    st.session_state.last_summary_result = None
+    st.session_state.active_collection = DEFAULT_COLLECTION
+    st.session_state.processing_job_id = None
+
+
 def expire_local_session_if_needed() -> bool:
     username = st.session_state.get("authenticated_user")
     if not username or st.session_state.get("auth_source") != "local":
@@ -1245,6 +1255,7 @@ def expire_local_session_if_needed() -> bool:
     last_activity = st.session_state.get("last_activity_at") or st.session_state.get("authenticated_at")
     if last_activity and time.time() - last_activity > SESSION_TTL_SECONDS:
         audit_event("session_expired", username=username)
+        reset_workspace_session_state()
         st.session_state.authenticated_user = None
         st.session_state.auth_source = None
         st.session_state.auth_subject = None
@@ -4127,8 +4138,8 @@ def main():
         if st.button("Log out", use_container_width=True):
             oidc_session = bool(get_oidc_user())
             audit_event("logout")
+            reset_workspace_session_state()
             st.session_state.authenticated_user = None
-            st.session_state.chat_histories = {}
             st.session_state.auth_source = None
             st.session_state.auth_subject = None
             st.session_state.auth_email = None
