@@ -263,6 +263,10 @@ def test_chat_threads_can_be_created_renamed_and_deleted(monkeypatch, tmp_path):
     assert len(app.get_chat_threads("research")) == 1
 
 
+def test_comment_mentions_are_extracted_and_deduplicated():
+    assert app.extract_comment_mentions("Please check @alice and @bob; @alice can approve.") == ["alice", "bob"]
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

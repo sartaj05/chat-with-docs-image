@@ -125,6 +125,7 @@ VERSIONS_JSON = "versions.json"
 COMPARISONS_JSON = "comparisons.json"
 SAVED_SEARCHES_JSON = "saved_searches.json"
 BOOKMARKS_JSON = "bookmarks.json"
+COMMENTS_JSON = "workspace_comments.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1186,6 +1187,64 @@ def render_security_controls() -> None:
             st.markdown("**Recent activity**")
             for event in events:
                 st.caption(f"{event['created_at']} · {event['action']} · {event['target']}")
+
+
+def get_workspace_comments_path() -> str:
+    return os.path.join(get_workspace_root(), COMMENTS_JSON)
+
+
+def extract_comment_mentions(text: str) -> List[str]:
+    return sorted(set(re.findall(r"(?<!\w)@([A-Za-z0-9_.-]{2,80})", str(text or ""))))
+
+
+def load_workspace_comments() -> List[Dict[str, Any]]:
+    comments = read_json(get_workspace_comments_path(), [])
+    return comments if isinstance(comments, list) else []
+
+
+def add_workspace_comment(text: str) -> Optional[Dict[str, Any]]:
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return None
+    comment = {
+        "comment_id": f"comment-{secrets.token_hex(8)}",
+        "username": st.session_state.get("authenticated_user", "anonymous"),
+        "text": clean_text[:4000],
+        "mentions": extract_comment_mentions(clean_text),
+        "created_at": utc_now_iso(),
+    }
+    comments = load_workspace_comments()
+    comments.append(comment)
+    write_json(get_workspace_comments_path(), comments[-200:])
+    audit_event(
+        "workspace_comment_added",
+        target=comment["comment_id"],
+        details={"mentions": comment["mentions"]},
+    )
+    return comment
+
+
+def render_workspace_collaboration() -> None:
+    with st.expander("Workspace collaboration", expanded=False):
+        comment_text = st.text_area(
+            "Add a comment or mention a teammate with @username",
+            key="workspace_comment_text",
+            height=90,
+        )
+        if st.button("Add comment", key="add_workspace_comment", use_container_width=True):
+            if add_workspace_comment(comment_text):
+                st.success("Comment added to this workspace.")
+                st.rerun()
+            st.warning("Comment cannot be empty.")
+        comments = list(reversed(load_workspace_comments()[-20:]))
+        if comments:
+            st.markdown("**Recent comments**")
+            for comment in comments:
+                mention_note = f" · mentions: {', '.join('@' + item for item in comment['mentions'])}" if comment.get("mentions") else ""
+                st.markdown(f"**{comment['username']}** · {comment['created_at']}{mention_note}")
+                st.write(comment["text"])
+        else:
+            st.caption("No workspace comments yet.")
 
 
 def login_lockout_remaining(username: str) -> int:
@@ -4418,6 +4477,7 @@ def main():
                 st.rerun()
 
         render_workspace_selector()
+        render_workspace_collaboration()
         render_security_controls()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":
