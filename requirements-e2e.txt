@@ -1,0 +1,2 @@
+# Optional browser automation dependency for scripts/deployment_e2e_test.py.
+playwright>=1.45

@@ -180,6 +180,20 @@ The repeatable HTTP portion can be run from a release machine:
 python -m scripts.deployment_smoke_test --url https://YOUR_APP_URL
 ```
 
+For the browser-based end-to-end flow, install the optional Playwright dependency
+and Chromium, then provide a real test account:
+
+```bash
+python -m pip install -r requirements-e2e.txt
+playwright install chromium
+python -m scripts.deployment_e2e_test --url https://YOUR_APP_URL \
+  --username smoke-user --password "$E2E_PASSWORD"
+```
+
+The E2E runner verifies login, upload/processing, document retrieval and chat,
+answer export, and logout. It needs a configured AI provider and a test account;
+it never creates or prints credentials.
+
 For a strict staging dependency check, use `DURABLE_STORAGE_MODE=postgres` or
 `dual-write` and run:
 
