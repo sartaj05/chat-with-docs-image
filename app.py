@@ -107,6 +107,7 @@ from chat_with_docs.notifications import (
     unread_count,
 )
 from chat_with_docs.workspace_usage import append_model_usage, calculate_local_usage
+from chat_with_docs.indexing_cache import CachedEmbeddings, cache_namespace
 
 load_dotenv()
 initialize_observability("web")
@@ -3381,7 +3382,18 @@ def build_faiss_index_at_path(index_path: str, documents: List[LCDocument]):
     LangChain's default save_local also writes a pickle containing the docstore.
     The app already persists documents as JSON, so the pickle is unnecessary.
     """
-    embeddings = get_embeddings()
+    base_embeddings = get_embeddings()
+    provider = get_ai_provider()
+    model = (
+        st.session_state.get("ollama_embedding_model", DEFAULT_OLLAMA_EMBEDDING_MODEL)
+        if provider == AI_OLLAMA
+        else "gemini-embedding-001"
+    )
+    embeddings = CachedEmbeddings(
+        base_embeddings,
+        os.path.join(index_path, "embedding_cache.json"),
+        cache_namespace(provider, model),
+    )
     vector_store = FAISS.from_documents(documents, embedding=embeddings)
     os.makedirs(index_path, exist_ok=True)
     faiss.write_index(vector_store.index, os.path.join(index_path, "index.faiss"))
