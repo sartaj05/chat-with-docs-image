@@ -99,6 +99,13 @@ from chat_with_docs.share_links import (
     resolve_share_token,
     revoke_share_link,
 )
+from chat_with_docs.notifications import (
+    add_notification,
+    list_notifications,
+    mark_all_notifications_read,
+    mark_notification_read,
+    unread_count,
+)
 
 load_dotenv()
 initialize_observability("web")
@@ -143,6 +150,7 @@ SAVED_SEARCHES_JSON = "saved_searches.json"
 BOOKMARKS_JSON = "bookmarks.json"
 COMMENTS_JSON = "workspace_comments.json"
 SHARE_LINKS_JSON = "share_links.json"
+NOTIFICATIONS_JSON = "notifications.json"
 
 SEARCH_CURRENT_COLLECTION = "Current Collection"
 SEARCH_ALL_COLLECTIONS = "All Collections"
@@ -1242,6 +1250,18 @@ def add_workspace_comment(text: str) -> Optional[Dict[str, Any]]:
         target=comment["comment_id"],
         details={"mentions": comment["mentions"]},
     )
+    for mentioned_user in comment["mentions"]:
+        try:
+            notify_workspace(
+                mentioned_user,
+                "mention",
+                f"{comment['username']} mentioned you",
+                comment["text"],
+                dedupe_key=f"{comment['comment_id']}:{mentioned_user}",
+            )
+        except (OSError, ValueError):
+            # A notification failure must not discard a saved collaboration comment.
+            pass
     return comment
 
 
@@ -1266,6 +1286,42 @@ def render_workspace_collaboration() -> None:
                 st.write(comment["text"])
         else:
             st.caption("No workspace comments yet.")
+
+
+def render_notification_center() -> None:
+    username = st.session_state.get("authenticated_user")
+    if not username:
+        return
+    workspace_id = get_storage_workspace_id()
+    count = unread_count(get_notifications_path(), username, workspace_id)
+    label = f"Notifications ({count} unread)" if count else "Notifications"
+    with st.expander(label, expanded=False):
+        notifications = list_notifications(
+            get_notifications_path(),
+            recipient=username,
+            workspace_id=workspace_id,
+            include_read=True,
+            limit=30,
+        )
+        if count and st.button("Mark all as read", key="mark_all_notifications_read", use_container_width=True):
+            mark_all_notifications_read(get_notifications_path(), username, workspace_id)
+            st.rerun()
+        if not notifications:
+            st.caption("No notifications yet.")
+            return
+        for item in notifications:
+            status = "Read" if item.get("read_at") else "Unread"
+            st.markdown(f"**{item.get('title', 'Notification')}** · {status}")
+            if item.get("body"):
+                st.caption(item["body"])
+            st.caption(f"{item.get('created_at', 'unknown time')} · {item.get('kind', 'general')}")
+            if not item.get("read_at") and st.button(
+                "Mark read",
+                key=f"notification_read_{item.get('notification_id')}",
+                use_container_width=True,
+            ):
+                mark_notification_read(get_notifications_path(), item["notification_id"])
+                st.rerun()
 
 
 def render_account_security() -> None:
@@ -1741,6 +1797,30 @@ def get_storage_workspace_id() -> str:
 
 def get_share_links_path() -> str:
     return os.path.join(APP_DATA_DIR, SHARE_LINKS_JSON)
+
+
+def get_notifications_path() -> str:
+    # Notifications intentionally live above individual local user folders so
+    # a mention can be delivered to another local account in the same app.
+    return os.path.join(APP_DATA_DIR, NOTIFICATIONS_JSON)
+
+
+def notify_workspace(
+    recipient: str,
+    kind: str,
+    title: str,
+    body: str = "",
+    dedupe_key: str = "",
+) -> Dict[str, Any]:
+    return add_notification(
+        get_notifications_path(),
+        recipient=recipient,
+        workspace_id=get_storage_workspace_id(),
+        kind=kind,
+        title=title,
+        body=body,
+        dedupe_key=dedupe_key,
+    )
 
 
 def get_app_base_url() -> str:
@@ -2809,6 +2889,16 @@ def render_processing_job_status() -> None:
     if job_status == "completed":
         st.success("Background indexing completed. Refresh the collection view to search the new content.")
     elif job_status == "failed":
+        try:
+            notify_workspace(
+                st.session_state.get("authenticated_user", ""),
+                "job_failure",
+                "Document processing failed",
+                str(status.get("error") or meta.get("message") or "Check the worker logs before retrying.")[:1000],
+                dedupe_key=f"job-failed:{job_id}",
+            )
+        except (OSError, ValueError):
+            pass
         st.error("Background indexing failed. Check the worker logs before retrying.")
         if status.get("error"):
             st.caption(str(status["error"])[:1000])
@@ -4830,6 +4920,7 @@ def main():
 
         render_workspace_selector()
         render_workspace_collaboration()
+        render_notification_center()
         render_account_security()
         render_backup_dashboard()
         render_connector_sync()
