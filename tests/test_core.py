@@ -246,6 +246,23 @@ def test_summary_templates_include_common_document_workflows():
     assert {"Legal", "Research", "Finance", "Meeting Notes"}.issubset(app.SUMMARY_TEMPLATES)
 
 
+def test_chat_threads_can_be_created_renamed_and_deleted(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "get_collection_path", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(app.durable_storage, "postgres_read_enabled", False)
+    monkeypatch.setattr(app.durable_storage, "postgres_enabled", False)
+    app.st.session_state["chat_histories"] = {}
+    app.st.session_state["active_chat_threads"] = {}
+
+    first = app.get_chat_threads("research")
+    created_id = app.create_chat_thread("research", "Legal review")
+
+    assert len(app.get_chat_threads("research")) == 2
+    assert app.rename_chat_thread("research", created_id, "Renamed review")
+    assert any(item["title"] == "Renamed review" for item in app.get_chat_threads("research"))
+    assert app.delete_chat_thread("research", created_id)
+    assert len(app.get_chat_threads("research")) == 1
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

@@ -790,8 +790,8 @@ class DurableStorage:
                             """
                             INSERT INTO app_chat_messages(
                                 workspace_id, collection_name, question, answer,
-                                sources, search_mode, source_query
-                            ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+                                sources, search_mode, source_query, thread_id
+                            ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
                             """,
                             (
                                 workspace_id,
@@ -801,6 +801,7 @@ class DurableStorage:
                                 json.dumps(item.get("sources", []), ensure_ascii=False),
                                 item.get("search_mode", ""),
                                 item.get("source_query", ""),
+                                item.get("thread_id", "default"),
                             )
                         )
         except Exception as error:
@@ -815,7 +816,7 @@ class DurableStorage:
                 with connection.cursor() as cursor:
                     cursor.execute(
                         """
-                        SELECT question, answer, sources, search_mode, source_query
+                        SELECT question, answer, sources, search_mode, source_query, thread_id
                         FROM app_chat_messages
                         WHERE workspace_id = %s AND collection_name = %s
                         ORDER BY id
@@ -829,11 +830,67 @@ class DurableStorage:
                             "sources": row["sources"] or [],
                             "search_mode": row["search_mode"] or "",
                             "source_query": row["source_query"] or "",
+                            "thread_id": row["thread_id"] or "default",
                         }
                         for row in cursor.fetchall()
                     ]
         except Exception as error:
             raise DurableStorageError(f"Could not load chat history from PostgreSQL: {error}") from error
+
+    def save_chat_threads(self, workspace_id: str, collection_name: str, threads: List[Dict[str, Any]]) -> None:
+        if not self.postgres_enabled:
+            return
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM app_chat_threads WHERE workspace_id = %s AND collection_name = %s",
+                        (workspace_id, collection_name),
+                    )
+                    for thread in threads:
+                        cursor.execute(
+                            """
+                            INSERT INTO app_chat_threads(
+                                thread_id, workspace_id, collection_name, title
+                            ) VALUES (%s, %s, %s, %s)
+                            """,
+                            (
+                                thread["thread_id"],
+                                workspace_id,
+                                collection_name,
+                                thread.get("title", "Untitled"),
+                            ),
+                        )
+        except Exception as error:
+            raise DurableStorageError(f"Could not save chat threads to PostgreSQL: {error}") from error
+
+    def load_chat_threads(self, workspace_id: str, collection_name: str) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT thread_id, title, created_at
+                        FROM app_chat_threads
+                        WHERE workspace_id = %s AND collection_name = %s
+                        ORDER BY created_at, thread_id
+                        """,
+                        (workspace_id, collection_name),
+                    )
+                    return [
+                        {
+                            "thread_id": row["thread_id"],
+                            "title": row["title"],
+                            "created_at": row["created_at"].isoformat() if row["created_at"] else "",
+                        }
+                        for row in cursor.fetchall()
+                    ]
+        except Exception as error:
+            raise DurableStorageError(f"Could not load chat threads from PostgreSQL: {error}") from error
 
     def save_audit_event(
         self,

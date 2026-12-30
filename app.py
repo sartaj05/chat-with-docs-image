@@ -118,6 +118,7 @@ DEFAULT_COLLECTION = "default"
 DOCUMENTS_JSON = "documents.json"
 FILE_METADATA_JSON = "file_metadata.json"
 CHAT_HISTORY_JSON = "chat_history.json"
+CHAT_THREADS_JSON = "chat_threads.json"
 ANSWER_FEEDBACK_JSON = "answer_feedback.json"
 VERSIONS_JSON = "versions.json"
 COMPARISONS_JSON = "comparisons.json"
@@ -733,6 +734,8 @@ def apply_custom_css():
 def initialize_session_state():
     if "chat_histories" not in st.session_state:
         st.session_state.chat_histories = {}
+    if "active_chat_threads" not in st.session_state:
+        st.session_state.active_chat_threads = {}
     if "active_collection" not in st.session_state:
         st.session_state.active_collection = DEFAULT_COLLECTION
     if "authenticated_user" not in st.session_state:
@@ -1250,6 +1253,7 @@ def set_authenticated_user(
 def reset_workspace_session_state() -> None:
     """Clear cached workspace results whenever the authenticated identity changes."""
     st.session_state.chat_histories = {}
+    st.session_state.active_chat_threads = {}
     st.session_state.last_rag_result = None
     st.session_state.last_summary_result = None
     st.session_state.active_collection = DEFAULT_COLLECTION
@@ -1739,6 +1743,7 @@ def clear_all_collections():
         shutil.rmtree(collections_dir)
     ensure_collections_dir()
     st.session_state.chat_histories = {}
+    st.session_state.active_chat_threads = {}
     st.session_state.active_collection = DEFAULT_COLLECTION
     audit_event("collections_cleared", target="*")
 
@@ -1757,6 +1762,8 @@ def get_chat_history(collection_name: str):
                 raw_history = durable_storage.load_chat_history(get_storage_workspace_id(), collection_name)
                 for item in raw_history:
                     item["sources"] = deserialize_documents(item.get("sources", []))
+                    item.setdefault("thread_id", "default")
+                    item.setdefault("thread_id", "default")
                     history.append(item)
             except DurableStorageError as error:
                 st.warning(f"Durable chat storage unavailable; using local cache: {error}")
@@ -1772,6 +1779,106 @@ def get_chat_history(collection_name: str):
                 history = []
         st.session_state.chat_histories[collection_name] = history
     return st.session_state.chat_histories[collection_name]
+
+
+def get_chat_threads_path(collection_name: str) -> str:
+    return os.path.join(get_collection_path(collection_name), CHAT_THREADS_JSON)
+
+
+def get_chat_threads(collection_name: str) -> List[Dict[str, Any]]:
+    path = get_chat_threads_path(collection_name)
+    threads = []
+    if durable_storage.postgres_read_enabled:
+        try:
+            threads = durable_storage.load_chat_threads(get_storage_workspace_id(), collection_name)
+        except DurableStorageError as error:
+            st.warning(f"Durable chat threads unavailable; using local threads: {error}")
+    if not threads:
+        threads = read_json(path, [])
+    if not isinstance(threads, list):
+        threads = []
+    threads = [item for item in threads if isinstance(item, dict) and item.get("thread_id")]
+    if not threads:
+        threads = [{
+            "thread_id": "default",
+            "title": "General Chat",
+            "created_at": utc_now_iso(),
+        }]
+        os.makedirs(get_collection_path(collection_name), exist_ok=True)
+        write_json(path, threads)
+        try:
+            durable_storage.save_chat_threads(get_storage_workspace_id(), collection_name, threads)
+        except DurableStorageError as error:
+            st.warning(f"Durable chat threads unavailable; local thread was saved: {error}")
+    return threads
+
+
+def save_chat_threads(collection_name: str, threads: List[Dict[str, Any]]) -> None:
+    os.makedirs(get_collection_path(collection_name), exist_ok=True)
+    write_json(get_chat_threads_path(collection_name), threads)
+    try:
+        durable_storage.save_chat_threads(get_storage_workspace_id(), collection_name, threads)
+    except DurableStorageError as error:
+        st.warning(f"Durable chat threads unavailable; local threads were saved: {error}")
+
+
+def get_active_chat_thread_id(collection_name: str) -> str:
+    threads = get_chat_threads(collection_name)
+    selected = st.session_state.active_chat_threads.get(collection_name)
+    valid_ids = {item["thread_id"] for item in threads}
+    if selected not in valid_ids:
+        selected = threads[0]["thread_id"]
+        st.session_state.active_chat_threads[collection_name] = selected
+    return selected
+
+
+def get_active_chat_history(collection_name: str) -> List[Dict[str, Any]]:
+    thread_id = get_active_chat_thread_id(collection_name)
+    return [
+        item for item in get_chat_history(collection_name)
+        if item.get("thread_id", "default") == thread_id
+    ]
+
+
+def create_chat_thread(collection_name: str, title: str = "New Conversation") -> str:
+    clean_title = str(title or "New Conversation").strip()[:120] or "New Conversation"
+    thread_id = f"thread-{secrets.token_hex(8)}"
+    threads = get_chat_threads(collection_name)
+    threads.append({"thread_id": thread_id, "title": clean_title, "created_at": utc_now_iso()})
+    save_chat_threads(collection_name, threads)
+    st.session_state.active_chat_threads[collection_name] = thread_id
+    return thread_id
+
+
+def rename_chat_thread(collection_name: str, thread_id: str, title: str) -> bool:
+    clean_title = str(title or "").strip()[:120]
+    if not clean_title:
+        return False
+    threads = get_chat_threads(collection_name)
+    for thread in threads:
+        if thread.get("thread_id") == thread_id:
+            thread["title"] = clean_title
+            save_chat_threads(collection_name, threads)
+            return True
+    return False
+
+
+def delete_chat_thread(collection_name: str, thread_id: str) -> bool:
+    threads = get_chat_threads(collection_name)
+    if len(threads) <= 1:
+        return False
+    remaining = [item for item in threads if item.get("thread_id") != thread_id]
+    if len(remaining) == len(threads):
+        return False
+    save_chat_threads(collection_name, remaining)
+    history = [
+        item for item in get_chat_history(collection_name)
+        if item.get("thread_id", "default") != thread_id
+    ]
+    st.session_state.chat_histories[collection_name] = history
+    persist_chat_history(collection_name)
+    st.session_state.active_chat_threads[collection_name] = remaining[0]["thread_id"]
+    return True
 
 
 def persist_chat_history(collection_name: str):
@@ -1807,6 +1914,7 @@ def save_chat_message(
 
     history.append(
         {
+            "thread_id": get_active_chat_thread_id(collection_name),
             "question": question,
             "answer": answer,
             "sources": source_docs,
@@ -1818,7 +1926,11 @@ def save_chat_message(
 
 
 def clear_chat_history(collection_name: str):
-    st.session_state.chat_histories[collection_name] = []
+    thread_id = get_active_chat_thread_id(collection_name)
+    st.session_state.chat_histories[collection_name] = [
+        item for item in get_chat_history(collection_name)
+        if item.get("thread_id", "default") != thread_id
+    ]
     persist_chat_history(collection_name)
 
 
@@ -1854,7 +1966,7 @@ def prepare_citation_documents(source_docs: List[LCDocument]) -> List[LCDocument
 
 
 def build_chat_history_text(collection_name: str):
-    history = get_chat_history(collection_name)
+    history = get_active_chat_history(collection_name)
     lines = []
     for index, item in enumerate(history, start=1):
         lines.append(f"Q{index}: {item['question']}")
@@ -1874,7 +1986,7 @@ def build_chat_history_text(collection_name: str):
 
 
 def build_chat_history_markdown(collection_name: str) -> str:
-    history = get_chat_history(collection_name)
+    history = get_active_chat_history(collection_name)
     lines = [f"# Chat History — {collection_name}", ""]
     for index, item in enumerate(history, start=1):
         lines.extend([
@@ -1896,7 +2008,7 @@ def build_chat_history_markdown(collection_name: str) -> str:
 def generate_chat_history_docx(collection_name: str) -> bytes:
     document = Document()
     document.add_heading(f"Chat History — {collection_name}", level=1)
-    for index, item in enumerate(get_chat_history(collection_name), start=1):
+    for index, item in enumerate(get_active_chat_history(collection_name), start=1):
         document.add_heading(f"Question {index}", level=2)
         document.add_paragraph(item.get("question", ""))
         document.add_heading("Answer", level=3)
@@ -3624,8 +3736,43 @@ def render_summary_result(summary_result: Optional[Dict[str, Any]], show_success
     )
 
 
+def render_chat_thread_controls(collection_name: str) -> None:
+    threads = get_chat_threads(collection_name)
+    with st.expander("Chat threads", expanded=False):
+        thread_ids = [item["thread_id"] for item in threads]
+        labels = {item["thread_id"]: item.get("title", "Untitled") for item in threads}
+        selected = st.selectbox(
+            "Active conversation",
+            thread_ids,
+            index=thread_ids.index(get_active_chat_thread_id(collection_name)),
+            format_func=lambda thread_id: labels.get(thread_id, thread_id),
+            key=f"chat_thread_selector_{collection_name}",
+        )
+        st.session_state.active_chat_threads[collection_name] = selected
+        new_title = st.text_input(
+            "New thread title",
+            value="New Conversation",
+            key=f"new_chat_thread_title_{collection_name}",
+        )
+        action_new, action_rename, action_delete = st.columns(3)
+        with action_new:
+            if st.button("New", key=f"new_chat_thread_{collection_name}", use_container_width=True):
+                create_chat_thread(collection_name, new_title)
+                st.rerun()
+        with action_rename:
+            if st.button("Rename", key=f"rename_chat_thread_{collection_name}", use_container_width=True):
+                if rename_chat_thread(collection_name, selected, new_title):
+                    st.rerun()
+                st.warning("Thread title cannot be empty.")
+        with action_delete:
+            if st.button("Delete", key=f"delete_chat_thread_{collection_name}", use_container_width=True):
+                if delete_chat_thread(collection_name, selected):
+                    st.rerun()
+                st.warning("The last remaining thread cannot be deleted.")
+
+
 def render_chat_history(collection_name: str):
-    history = get_chat_history(collection_name)
+    history = get_active_chat_history(collection_name)
 
     if not history:
         st.info("No chat yet. Ask a question after processing your selected collection.")
@@ -4711,8 +4858,9 @@ def main():
                             render_summary_result(st.session_state.last_summary_result, show_success=True)
 
     with col2:
+        render_chat_thread_controls(active_collection)
         render_chat_memory_status(
-            get_chat_history(active_collection),
+            get_active_chat_history(active_collection),
             max_messages=5
         )
         with st.expander("💬 Ask Documents", expanded=True):
