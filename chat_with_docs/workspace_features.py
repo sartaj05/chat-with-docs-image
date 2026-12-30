@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import difflib
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,6 +120,38 @@ def compare_version_manifests(previous: List[Dict[str, Any]], current: List[Dict
             if previous_by_name[name].get("content_sha256") == current_by_name[name].get("content_sha256")
         ),
     }
+
+
+def build_version_restore_preview(
+    previous: Dict[str, Any] | None,
+    current: Dict[str, Any],
+    max_diff_chars: int = 20000,
+) -> Dict[str, Any]:
+    """Build a bounded file and text diff before a version restore."""
+    previous = previous or {"files": [], "documents": []}
+    changes = compare_version_manifests(previous.get("files", []), current.get("files", []))
+
+    def file_text(version: Dict[str, Any], file_name: str) -> str:
+        return "\n\n".join(
+            str(item.get("page_content", ""))
+            for item in version.get("documents", []) or []
+            if isinstance(item, dict)
+            and isinstance(item.get("metadata"), dict)
+            and item["metadata"].get("file_name") == file_name
+        )
+
+    diffs = {}
+    for file_name in changes["changed"]:
+        diff = "".join(
+            difflib.unified_diff(
+                file_text(previous, file_name).splitlines(True),
+                file_text(current, file_name).splitlines(True),
+                fromfile=f"current/{file_name}",
+                tofile=f"restore/{file_name}",
+            )
+        )
+        diffs[file_name] = diff[:max(1000, int(max_diff_chars))]
+    return {"changes": changes, "diffs": diffs}
 
 
 def restore_collection_version(path: str | Path, version_id: str) -> Optional[List[Dict[str, Any]]]:

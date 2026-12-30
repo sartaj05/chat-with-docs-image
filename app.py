@@ -85,6 +85,7 @@ from chat_with_docs.workspace_features import (
     read_json,
     remove_record,
     compare_version_manifests,
+    build_version_restore_preview,
     restore_collection_version,
     save_comparison,
     sha256_bytes,
@@ -5181,18 +5182,51 @@ def render_version_history(collection_name: str, can_edit: bool) -> None:
                     with st.expander("View changed files", expanded=False):
                         for file_name in changed_files:
                             st.write(file_name)
+            version_id = version["version_id"]
+            preview_key = f"restore_preview_{collection_name}"
             if st.button(
-                f"Restore version {version.get('version_number', '?')}",
-                key=f"restore_version_{collection_name}_{version.get('version_id')}",
+                f"Preview restore for version {version.get('version_number', '?')}",
+                key=f"preview_restore_{collection_name}_{version_id}",
                 disabled=not can_edit,
             ):
-                try:
-                    if restore_saved_collection_version(collection_name, version["version_id"]):
-                        st.success("Version restored and reindexed.")
-                        st.rerun()
-                    st.error("The selected version could not be restored.")
-                except Exception as error:
-                    st.error(f"Version restore failed: {error}")
+                st.session_state[preview_key] = version_id
+            if st.session_state.get(preview_key) == version_id:
+                previous_version = versions[version_index - 1] if version_index > 0 else None
+                preview = build_version_restore_preview(previous_version, version)
+                preview_changes = preview["changes"]
+                st.info(
+                    "Restore preview: "
+                    f"{len(preview_changes['added'])} added · "
+                    f"{len(preview_changes['changed'])} changed · "
+                    f"{len(preview_changes['removed'])} removed · "
+                    f"{len(preview_changes['unchanged'])} unchanged"
+                )
+                for file_name, diff_text in preview["diffs"].items():
+                    st.markdown(f"**Text diff: {file_name}**")
+                    st.code(diff_text or "No text changes detected.", language="diff")
+                if preview_changes["added"] or preview_changes["removed"]:
+                    st.caption(
+                        "Files added: " + ", ".join(preview_changes["added"] or ["none"]) +
+                        " · files removed: " + ", ".join(preview_changes["removed"] or ["none"])
+                    )
+                confirmed = st.checkbox(
+                    "I reviewed this preview and want to restore this version.",
+                    key=f"confirm_restore_{collection_name}_{version_id}",
+                    disabled=not can_edit,
+                )
+                if st.button(
+                    "Confirm restore",
+                    key=f"confirm_restore_button_{collection_name}_{version_id}",
+                    disabled=not can_edit or not confirmed,
+                ):
+                    try:
+                        if restore_saved_collection_version(collection_name, version_id):
+                            st.success("Version restored and reindexed.")
+                            st.session_state.pop(preview_key, None)
+                            st.rerun()
+                        st.error("The selected version could not be restored.")
+                    except Exception as error:
+                        st.error(f"Version restore failed: {error}")
 
 
 def load_saved_searches() -> List[Dict[str, Any]]:

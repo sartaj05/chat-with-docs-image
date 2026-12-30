@@ -7,6 +7,7 @@ from scripts.staging_validation import run_staging_validation
 from chat_with_docs.workspace_features import (
     append_collection_version,
     compare_version_manifests,
+    build_version_restore_preview,
     duplicate_uploads,
     list_collection_versions,
     read_json,
@@ -50,6 +51,29 @@ def test_version_manifest_comparison_reports_added_changed_and_removed_files():
         "changed": ["changed.txt"],
         "unchanged": ["same.txt"],
     }
+
+
+def test_version_restore_preview_contains_file_changes_and_text_diff():
+    previous = {
+        "files": [{"file_name": "policy.txt", "content_sha256": "old"}],
+        "documents": [{"page_content": "Retention: 30 days", "metadata": {"file_name": "policy.txt"}}],
+    }
+    current = {
+        "files": [
+            {"file_name": "policy.txt", "content_sha256": "new"},
+            {"file_name": "new.txt", "content_sha256": "new-file"},
+        ],
+        "documents": [
+            {"page_content": "Retention: 90 days", "metadata": {"file_name": "policy.txt"}},
+            {"page_content": "Added", "metadata": {"file_name": "new.txt"}},
+        ],
+    }
+
+    preview = build_version_restore_preview(previous, current)
+
+    assert preview["changes"]["changed"] == ["policy.txt"]
+    assert preview["changes"]["added"] == ["new.txt"]
+    assert "Retention: 90 days" in preview["diffs"]["policy.txt"]
 
 
 def test_duplicate_uploads_uses_content_hashes():
