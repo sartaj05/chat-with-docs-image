@@ -173,6 +173,14 @@ def test_image_upload_extensions_are_supported_for_ocr():
     assert not app.is_image_upload_name("notes.pdf")
 
 
+def test_summary_state_is_initialized_for_rerun_persistence():
+    app.st.session_state.pop("last_summary_result", None)
+
+    app.initialize_session_state()
+
+    assert app.st.session_state.last_summary_result is None
+
+
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):
     auth_db = tmp_path / "auth.db"
     monkeypatch.setattr(app, "AUTH_DB", str(auth_db))

@@ -763,6 +763,8 @@ def initialize_session_state():
         }
     if "last_rag_result" not in st.session_state:
         st.session_state.last_rag_result = None
+    if "last_summary_result" not in st.session_state:
+        st.session_state.last_summary_result = None
     if "feedback_submitted" not in st.session_state:
         st.session_state.feedback_submitted = {}
 
@@ -3479,6 +3481,28 @@ def render_result_actions(
             mime="text/plain",
             use_container_width=True
         )
+def render_summary_result(summary_result: Optional[Dict[str, Any]], show_success: bool = False) -> None:
+    """Render the latest summary so download/feedback reruns do not lose it."""
+    if not summary_result or not summary_result.get("answer"):
+        return
+    if show_success:
+        st.success("Summary generated")
+    st.write(summary_result["answer"])
+    download_pdf(summary_result["answer"])
+    render_result_actions(
+        result_key="summary",
+        title="Document Summary",
+        prompt_text=summary_result.get("prompt_text", "Create a clear summary"),
+        answer_text=summary_result["answer"],
+        source_docs=summary_result.get("source_docs", []),
+    )
+    show_sources(
+        summary_result.get("source_docs", []),
+        title="Summary Sources",
+        query=summary_result.get("prompt_text", ""),
+    )
+
+
 def render_chat_history(collection_name: str):
     history = get_chat_history(collection_name)
 
@@ -4501,6 +4525,10 @@ def main():
             user_instruction = st.text_input("Summary instruction", value="Create a clear summary")
             summary_length = st.selectbox("Summary length", ["short", "medium", "long"])
 
+            saved_summary = st.session_state.get("last_summary_result")
+            if saved_summary and saved_summary.get("collection_name") == active_collection:
+                render_summary_result(saved_summary)
+
             if st.button("✍️ Generate Summary", use_container_width=True):
                 if search_mode == SEARCH_CURRENT_COLLECTION and not collection_has_index(active_collection):
                     st.warning("Please process files into this collection first.")
@@ -4522,25 +4550,15 @@ def main():
                             use_reranker=st.session_state.use_reranker
                         )
                         if summary:
-                            st.success("Summary generated")
-
-                            st.write(summary)
-
-                            download_pdf(summary)
-
-                            render_result_actions(
-                                result_key="summary",
-                                title="Document Summary",
-                                prompt_text=f"{user_instruction} {user_topic}",
-                                answer_text=summary,
-                                source_docs=source_docs
-                            )
-
-                            show_sources(
-                                source_docs,
-                                title="Summary Sources",
-                                query=f"{user_instruction} {user_topic}"
-                            )
+                            st.session_state.last_summary_result = {
+                                "collection_name": active_collection,
+                                "search_mode": search_mode,
+                                "prompt_text": f"{user_instruction} {user_topic}".strip(),
+                                "answer": summary,
+                                "source_docs": source_docs,
+                                "summary_length": summary_length,
+                            }
+                            render_summary_result(st.session_state.last_summary_result, show_success=True)
 
     with col2:
         render_chat_memory_status(
