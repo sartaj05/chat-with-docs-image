@@ -101,11 +101,11 @@ The application supports `local`, `dual-write`, and `postgres` modes. `VECTOR_DI
 
 PostgreSQL schema changes are versioned under [migrations](migrations). Render runs the migration command before starting the web service through `render.yaml`:
 
-    python migrate.py
+    python -m scripts.migrate
 
 To run it manually against a staging or production database:
 
-    DURABLE_STORAGE_MODE=postgres DATABASE_URL=... VECTOR_DIMENSIONS=3072 python migrate.py
+    DURABLE_STORAGE_MODE=postgres DATABASE_URL=... VECTOR_DIMENSIONS=3072 python -m scripts.migrate
 
 Migration `002_fixed_vector_dimensions.sql` checks existing vectors before changing the column and creating the HNSW cosine index. If it reports a dimension mismatch, stop the deploy and re-embed that collection with the selected model; do not bypass the check or mix embedding models in one vector index.
 
@@ -121,7 +121,7 @@ The repository now includes an RQ worker path for OCR, extraction, embeddings, a
 
 The included render.yaml defines a web service, a chat-with-docs-worker background worker, and a chat-with-docs-queue Key Value instance. The worker starts with:
 
-    python worker.py
+    python -m scripts.worker
 
 If you provision services manually, set the internal Key Value connection URL as REDIS_URL on both the web service and worker. Use the same RQ_QUEUE_NAME value on both services. Set DURABLE_STORAGE_MODE=postgres for both services before enabling queued uploads.
 
@@ -148,7 +148,7 @@ Model usage is also written to the app_model_usage PostgreSQL table when durable
 
 `/_stcore/health` confirms that the Streamlit process is running. The repository also includes a dependency readiness command for launch checks:
 
-    python healthcheck.py
+    python -m scripts.healthcheck
 
 In PostgreSQL mode it verifies PostgreSQL/pgvector, R2, Redis, and—when `REQUIRE_GEMINI=true`—the Gemini key configuration. The background worker runs the same checks before consuming jobs and exits with the failed dependency names if it is not ready.
 
@@ -168,7 +168,7 @@ QUOTA_GEMINI_USD_MONTH=25
 
 Collection deletion removes PostgreSQL rows and tracked R2 source/export objects. Retention cleanup removes expired exports, terminal job records, old model-usage records, and old untracked R2 objects. Preview the next cleanup with:
 
-    python lifecycle_cleanup.py --dry-run
+    python -m scripts.lifecycle_cleanup --dry-run
 
 Run the real cleanup daily using the included Render cron service or an equivalent scheduler. Configure retention with `RETENTION_EXPORT_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_USAGE_DAYS`, and `RETENTION_ORPHAN_DAYS`. Keep database and R2 backups enabled separately and test a restore before opening the service publicly.
 
@@ -177,14 +177,14 @@ Run the real cleanup daily using the included Render cron service or an equivale
 The repeatable HTTP portion can be run from a release machine:
 
 ```bash
-python deployment_smoke_test.py --url https://YOUR_APP_URL
+python -m scripts.deployment_smoke_test --url https://YOUR_APP_URL
 ```
 
 For a strict staging dependency check, use `DURABLE_STORAGE_MODE=postgres` or
 `dual-write` and run:
 
 ```bash
-python staging_validation.py
+python -m scripts.staging_validation
 ```
 
 This command does not enable degraded startup and exits non-zero until PostgreSQL/pgvector,
@@ -193,12 +193,12 @@ R2, Redis, Gemini, and OIDC are all configured and reachable.
 Before launch, run the R2 backup round trip and Redis worker probes:
 
 ```bash
-python r2_backup_restore_test.py
-python queue_validation.py
-python load_test.py --url https://YOUR_APP_URL/_stcore/health --requests 1000 --workers 50
+python -m scripts.r2_backup_restore_test
+python -m scripts.queue_validation
+python -m scripts.load_test --url https://YOUR_APP_URL/_stcore/health --requests 1000 --workers 50
 ```
 
-Use `rollback_verification.py` against the current and previous deployment URLs after every release.
+Use `python -m scripts.rollback_verification` against the current and previous deployment URLs after every release.
 
 Run this test with a small sample PDF or image after every deployment:
 
@@ -219,7 +219,7 @@ Run this test with a small sample PDF or image after every deployment:
 ## Local validation before deployment
 
 ```bash
-python -m py_compile app.py dashboard_memory_suggestions.py source_preview.py durable_storage.py job_queue.py worker.py worker_tasks.py rag_quality.py rag_evaluation.py observability.py migrate.py workspace_features.py security_controls.py deployment_smoke_test.py staging_validation.py r2_backup_restore_test.py queue_validation.py load_test.py rollback_verification.py monitoring_alerts.py launch_checklist.py
+python -m compileall -q app.py chat_with_docs scripts
 python -m pytest -q
 ```
 

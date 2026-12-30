@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from durable_storage import DurableStorage
+from chat_with_docs.durable_storage import DurableStorage
 
 
 def _flag(name: str, default: bool = False) -> bool:
@@ -75,7 +75,7 @@ def _oidc_secrets_candidates() -> list[Path]:
     candidates.extend(
         [
             Path("/etc/secrets/secrets.toml"),
-            Path(__file__).resolve().parent / ".streamlit" / "secrets.toml",
+            Path(__file__).resolve().parents[1] / ".streamlit" / "secrets.toml",
             Path.cwd() / ".streamlit" / "secrets.toml",
             Path.home() / ".streamlit" / "secrets.toml",
         ]

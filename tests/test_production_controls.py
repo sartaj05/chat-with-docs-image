@@ -1,7 +1,7 @@
 import pytest
 
-from healthcheck import production_configuration_gaps, run_health_checks
-from production_controls import QuotaConfig, QuotaExceeded, quota_violations, raise_for_quota
+from chat_with_docs.healthcheck import production_configuration_gaps, run_health_checks
+from chat_with_docs.production_controls import QuotaConfig, QuotaExceeded, quota_violations, raise_for_quota
 
 
 def test_quota_config_reads_limits_and_allows_zero(monkeypatch):

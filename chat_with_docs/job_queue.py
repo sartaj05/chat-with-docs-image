@@ -37,7 +37,7 @@ def enqueue_document_processing(payload: Dict[str, Any]) -> str:
         default_timeout=int(os.getenv("RQ_JOB_TIMEOUT_SECONDS", "1800")),
     )
     job = queue.enqueue(
-        "worker_tasks.process_document_job",
+        "chat_with_docs.worker_tasks.process_document_job",
         payload,
         job_timeout=int(os.getenv("RQ_JOB_TIMEOUT_SECONDS", "1800")),
         result_ttl=int(os.getenv("RQ_RESULT_TTL_SECONDS", "86400")),

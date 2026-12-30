@@ -34,7 +34,7 @@ Implemented feature areas:
 - Streaming answers with `st.write_stream`.
 - Optional layout-aware OCR that preserves detected block, paragraph, and line order.
 - RAG quality checks with citation validation, prompt-injection guards, and Helpful / Not helpful feedback.
-- Versioned offline RAG evaluation cases and scoring via `python rag_evaluation.py`.
+- Versioned offline RAG evaluation cases and scoring via `python -m scripts.rag_evaluation`.
 - Optional Sentry monitoring, structured JSON logs, latency metrics, and Gemini usage/cost telemetry.
 - Auth0-subject-backed workspace identities and PostgreSQL memberships with owner/admin/editor/viewer roles.
 - Versioned PostgreSQL migrations with fixed-dimension pgvector storage and an HNSW cosine index.
@@ -47,13 +47,13 @@ Collection imports accept JSON documents and metadata only. Any supplied FAISS i
 
 CI runs compilation and pytest through `.github/workflows/ci.yml`. A Docker-based Render deployment template is provided in `render.yaml` with a persistent `/app/data` disk. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment and storage guidance.
 
-When PostgreSQL storage is enabled, set `VECTOR_DIMENSIONS` consistently for the embedding model and run `python migrate.py` before the first application start. Existing vectors with a different dimension are rejected during migration so they can be re-embedded intentionally.
+When PostgreSQL storage is enabled, set `VECTOR_DIMENSIONS` consistently for the embedding model and run `python -m scripts.migrate` before the first application start. Existing vectors with a different dimension are rejected during migration so they can be re-embedded intentionally.
 
-Use `python healthcheck.py` to verify PostgreSQL/pgvector, R2, Redis, and required Gemini configuration. Run `python lifecycle_cleanup.py --dry-run` before scheduling `python lifecycle_cleanup.py` as a daily production maintenance task.
+Use `python -m scripts.healthcheck` to verify PostgreSQL/pgvector, R2, Redis, and required Gemini configuration. Run `python -m scripts.lifecycle_cleanup --dry-run` before scheduling `python -m scripts.lifecycle_cleanup` as a daily production maintenance task.
 
-For a deployed HTTP smoke test, run `python deployment_smoke_test.py --url https://your-app.example.com`. For strict staging validation of PostgreSQL, pgvector, R2, Redis, Gemini, and OIDC, configure the production environment and run `python staging_validation.py`.
+For a deployed HTTP smoke test, run `python -m scripts.deployment_smoke_test --url https://your-app.example.com`. For strict staging validation of PostgreSQL, pgvector, R2, Redis, Gemini, and OIDC, configure the production environment and run `python -m scripts.staging_validation`.
 
-Production hardening probes are available with `python r2_backup_restore_test.py`, `python queue_validation.py`, `python load_test.py --url https://your-app.example.com/_stcore/health`, and `python rollback_verification.py --current-url https://current.example.com --rollback-url https://previous.example.com`. Review [PUBLIC_LAUNCH_CHECKLIST.md](PUBLIC_LAUNCH_CHECKLIST.md) before launch.
+Production hardening probes are available with `python -m scripts.r2_backup_restore_test`, `python -m scripts.queue_validation`, `python -m scripts.load_test --url https://your-app.example.com/_stcore/health`, and `python -m scripts.rollback_verification --current-url https://current.example.com --rollback-url https://previous.example.com`. Review [PUBLIC_LAUNCH_CHECKLIST.md](PUBLIC_LAUNCH_CHECKLIST.md) before launch.
 
 Local mode also supports document version history, duplicate upload detection, saved searches, source bookmarks, persistent comparison history, and ZIP backup verification.
 
@@ -61,4 +61,12 @@ External integration tests are opt-in: set `RUN_EXTERNAL_TESTS=1` with `GOOGLE_A
 
 PDF extraction uses the maintained `pypdf` package.
 
-Generated local folders are ignored by Git: `collections/`, `backups/`, `faiss_index/`, `workspaces/`, and `users.json`.
+Generated local folders are ignored by Git: `collections/`, `backups/`, `faiss_index/`, `workspaces/`, `coverage/`, and `portfolio_screenshot_work/`.
+
+## Project structure
+
+- `app.py` - Streamlit application entrypoint.
+- `chat_with_docs/` - reusable application modules for storage, retrieval, queueing, observability, security, and workspace features.
+- `scripts/` - deployment, migration, worker, validation, and maintenance commands; run them with `python -m scripts.<name>`.
+- `tests/` - automated tests.
+- `migrations/`, `evaluation/`, and `monitoring/` - database, RAG evaluation, and monitoring assets.

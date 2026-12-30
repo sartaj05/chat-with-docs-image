@@ -7,8 +7,8 @@ import json
 import secrets
 from typing import Any, Dict
 
-from durable_storage import DurableStorage
-from workspace_features import sha256_bytes
+from chat_with_docs.durable_storage import DurableStorage
+from chat_with_docs.workspace_features import sha256_bytes
 
 
 def run_r2_round_trip(storage: DurableStorage | None = None) -> Dict[str, Any]:

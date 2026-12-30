@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from production_controls import QuotaConfig, raise_for_quota
+from chat_with_docs.production_controls import QuotaConfig, raise_for_quota
 
 
 class DurableStorageError(RuntimeError):
@@ -134,7 +134,7 @@ class DurableStorage:
 
     def migration_files(self) -> List[Path]:
         """Return ordered SQL migrations shipped with the application."""
-        migration_dir = Path(__file__).resolve().parent / "migrations"
+        migration_dir = Path(__file__).resolve().parents[1] / "migrations"
         return sorted(migration_dir.glob("*.sql"))
 
     def apply_migrations(self) -> List[str]:

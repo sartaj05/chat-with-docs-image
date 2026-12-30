@@ -1,7 +1,7 @@
 import pytest
 
-from job_queue import get_job_status, queue_enabled, retry_document_processing
-from healthcheck import run_health_checks
+from chat_with_docs.job_queue import get_job_status, queue_enabled, retry_document_processing
+from chat_with_docs.healthcheck import run_health_checks
 
 
 def test_queue_is_disabled_without_redis(monkeypatch):

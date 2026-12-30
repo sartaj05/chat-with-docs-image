@@ -2,9 +2,9 @@ import io
 import json
 import zipfile
 
-from deployment_smoke_test import run_smoke_test
-from staging_validation import run_staging_validation
-from workspace_features import (
+from scripts.deployment_smoke_test import run_smoke_test
+from scripts.staging_validation import run_staging_validation
+from chat_with_docs.workspace_features import (
     append_collection_version,
     duplicate_uploads,
     list_collection_versions,

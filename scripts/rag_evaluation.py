@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, Iterable, List
 
-from rag_quality import validate_citations
+from chat_with_docs.rag_quality import validate_citations
 
 
 def load_json(path: str | Path) -> Any:

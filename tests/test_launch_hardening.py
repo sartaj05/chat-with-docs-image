@@ -1,9 +1,9 @@
-from load_test import run_load_test
-from monitoring_alerts import evaluate_alerts
-from queue_validation import run_queue_validation
-from r2_backup_restore_test import run_r2_round_trip
-from rollback_verification import run_rollback_verification
-from security_controls import SlidingWindowRateLimiter
+from scripts.load_test import run_load_test
+from scripts.monitoring_alerts import evaluate_alerts
+from scripts.queue_validation import run_queue_validation
+from scripts.r2_backup_restore_test import run_r2_round_trip
+from scripts.rollback_verification import run_rollback_verification
+from chat_with_docs.security_controls import SlidingWindowRateLimiter
 
 
 def test_rate_limiter_blocks_and_expires_events():
@@ -78,7 +78,7 @@ def test_r2_round_trip_uses_configured_storage(monkeypatch):
         def delete_object(self, **kwargs):
             self.objects.pop(kwargs["Key"], None)
 
-    from durable_storage import DurableStorage
+    from chat_with_docs.durable_storage import DurableStorage
 
     storage = DurableStorage()
     storage._r2_client = FakeR2()

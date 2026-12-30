@@ -6,9 +6,9 @@ import io
 import os
 from typing import Any, Dict, List
 
-from durable_storage import DurableStorage, DurableStorageError
-from job_queue import update_job_progress
-from observability import observe_operation, set_observability_context
+from chat_with_docs.durable_storage import DurableStorage, DurableStorageError
+from chat_with_docs.job_queue import update_job_progress
+from chat_with_docs.observability import observe_operation, set_observability_context
 
 
 class StoredUpload(io.BytesIO):

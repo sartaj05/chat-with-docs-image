@@ -2,7 +2,7 @@
 
 from dotenv import load_dotenv
 
-from durable_storage import DurableStorage, DurableStorageError
+from chat_with_docs.durable_storage import DurableStorage, DurableStorageError
 
 
 def main() -> int:

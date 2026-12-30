@@ -7,8 +7,8 @@ import os
 import sys
 from typing import Any, Dict
 
-from durable_storage import DurableStorage
-from healthcheck import run_health_checks
+from chat_with_docs.durable_storage import DurableStorage
+from chat_with_docs.healthcheck import run_health_checks
 
 
 def run_staging_validation() -> Dict[str, Any]:

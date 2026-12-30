@@ -6,7 +6,7 @@ import argparse
 import json
 from typing import Any, Dict
 
-from deployment_smoke_test import run_smoke_test
+from scripts.deployment_smoke_test import run_smoke_test
 
 
 def run_rollback_verification(current_url: str, rollback_url: str, timeout: float = 10.0) -> Dict[str, Any]:

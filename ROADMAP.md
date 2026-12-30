@@ -39,7 +39,7 @@ Current limitations:
 - Local fallback roles and production PostgreSQL workspace memberships are available; password recovery and MFA remain provider-managed through Auth0.
 - External Gemini and Ollama tests are opt-in.
 - Deployment smoke testing and strict staging preflight are available through
-  `deployment_smoke_test.py` and `staging_validation.py`.
+  `scripts/deployment_smoke_test.py` and `scripts/staging_validation.py`.
 - Local/basic mode now persists document versions, detects duplicate uploads,
   saves searches and source bookmarks, stores comparison history, and verifies
   generated ZIP backups.
@@ -138,7 +138,7 @@ Status: RQ queue integration, Render worker entrypoint, R2-backed staging, job p
 Code changes:
 
 - Add `redis` and `rq` dependencies.
-- Add a `worker.py` entrypoint for Render Background Worker.
+- Add a `scripts/worker.py` entrypoint for Render Background Worker.
 - Add job states: `queued`, `processing`, `completed`, `failed`, and `cancelled`.
 - Enqueue one durable job per upload or collection operation.
 - Make jobs idempotent so retries cannot duplicate chunks or files.

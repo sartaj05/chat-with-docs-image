@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict
 
-from healthcheck import run_health_checks
+from chat_with_docs.healthcheck import run_health_checks
 
 
 def launch_gate() -> Dict[str, Any]:
@@ -17,7 +17,7 @@ def launch_gate() -> Dict[str, Any]:
         "ready": report["ready"] and os.getenv("ALLOW_DEGRADED_STARTUP", "false").lower() in {"0", "false", "no", "off"},
         "degraded_startup_disabled": os.getenv("ALLOW_DEGRADED_STARTUP", "false").lower() in {"0", "false", "no", "off"},
         "health": report,
-        "checklist": str(Path(__file__).resolve().parent / "PUBLIC_LAUNCH_CHECKLIST.md"),
+        "checklist": str(Path(__file__).resolve().parents[1] / "PUBLIC_LAUNCH_CHECKLIST.md"),
     }
 
 

@@ -4,11 +4,11 @@ The versioned cases in rag_cases.json are small, deterministic checks for retrie
 
 Load the dataset:
 
-    python rag_evaluation.py
+    python -m scripts.rag_evaluation
 
 Score application results:
 
-    python rag_evaluation.py --dataset evaluation/rag_cases.json --results evaluation/results.example.json
+    python -m scripts.rag_evaluation --dataset evaluation/rag_cases.json --results evaluation/results.example.json
 
 The results file is an array of objects with this shape:
 

@@ -13,7 +13,7 @@ import time
 from pathlib import PurePosixPath
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-from source_preview import render_source_preview
+from chat_with_docs.source_preview import render_source_preview
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -40,17 +40,17 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from pydantic import PrivateAttr
 from langchain.chains.question_answering import load_qa_chain
 from langchain.prompts import PromptTemplate
-from dashboard_memory_suggestions import (
+from chat_with_docs.dashboard_memory_suggestions import (
     render_collection_dashboard,
     build_semantic_chat_context,
     render_chat_memory_status,
     generate_suggested_questions,
     render_suggested_questions
 )
-from durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
-from healthcheck import allow_degraded_startup, production_configuration_gaps
-from job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
-from observability import (
+from chat_with_docs.durable_storage import DurableStorage, DurableStorageError, read_vector_dimensions
+from chat_with_docs.healthcheck import allow_degraded_startup, production_configuration_gaps
+from chat_with_docs.job_queue import enqueue_document_processing, get_job_status, queue_enabled, retry_document_processing
+from chat_with_docs.observability import (
     capture_exception,
     extract_usage_metadata,
     get_observability_context,
@@ -61,13 +61,13 @@ from observability import (
     record_model_usage,
     set_observability_context,
 )
-from rag_quality import (
+from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
     validate_citations,
 )
-from production_controls import QuotaConfig, QuotaExceeded, format_quota_usage
-from workspace_features import (
+from chat_with_docs.production_controls import QuotaConfig, QuotaExceeded, format_quota_usage
+from chat_with_docs.workspace_features import (
     append_collection_version,
     duplicate_uploads,
     list_collection_versions,
@@ -81,7 +81,7 @@ from workspace_features import (
     verify_backup,
     write_json,
 )
-from security_controls import SlidingWindowRateLimiter, security_metadata_html
+from chat_with_docs.security_controls import SlidingWindowRateLimiter, security_metadata_html
 
 load_dotenv()
 initialize_observability("web")

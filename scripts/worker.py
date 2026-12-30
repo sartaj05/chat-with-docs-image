@@ -2,8 +2,8 @@
 
 import os
 
-from healthcheck import run_health_checks
-from observability import initialize_observability
+from chat_with_docs.healthcheck import run_health_checks
+from chat_with_docs.observability import initialize_observability
 
 
 def main() -> None:

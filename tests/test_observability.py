@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from observability import extract_usage_metadata, record_model_usage
+from chat_with_docs.observability import extract_usage_metadata, record_model_usage
 
 
 def test_extract_usage_metadata_supports_gemini_fields():

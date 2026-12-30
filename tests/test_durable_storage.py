@@ -1,6 +1,6 @@
 import pytest
 
-from durable_storage import (
+from chat_with_docs.durable_storage import (
     DurableStorage,
     DurableStorageError,
     safe_object_part,

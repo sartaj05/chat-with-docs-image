@@ -24,13 +24,13 @@ def run_queue_validation(wait_seconds: float = 30.0) -> Dict[str, Any]:
         return {"ready": False, "error": "Redis ping failed."}
     queue = Queue(os.getenv("RQ_QUEUE_NAME", "document-processing"), connection=connection)
     success_job = queue.enqueue(
-        "worker_tasks.queue_health_probe",
+        "chat_with_docs.worker_tasks.queue_health_probe",
         False,
         result_ttl=300,
         failure_ttl=300,
     )
     failure_job = queue.enqueue(
-        "worker_tasks.queue_health_probe",
+        "chat_with_docs.worker_tasks.queue_health_probe",
         True,
         result_ttl=300,
         failure_ttl=300,

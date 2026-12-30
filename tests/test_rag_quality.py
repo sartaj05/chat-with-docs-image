@@ -1,5 +1,5 @@
-from rag_evaluation import evaluate_results
-from rag_quality import (
+from scripts.rag_evaluation import evaluate_results
+from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
     validate_citations,
