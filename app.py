@@ -1547,6 +1547,47 @@ def render_notification_center() -> None:
                 st.rerun()
 
 
+def load_workspace_activity_events(limit: int = 50, action: str = "") -> List[Dict[str, Any]]:
+    if durable_storage.postgres_read_enabled:
+        try:
+            return durable_storage.list_audit_events(
+                get_storage_workspace_id(),
+                limit=limit,
+                action=action or None,
+            )
+        except DurableStorageError:
+            pass
+    events = query_audit_events(limit=limit)
+    if action:
+        events = [item for item in events if item.get("action") == action]
+    return events
+
+
+def render_workspace_activity_feed() -> None:
+    if not st.session_state.get("authenticated_user"):
+        return
+    events = load_workspace_activity_events(limit=50)
+    actions = sorted({str(item.get("action", "")) for item in events if item.get("action")})
+    with st.expander("Workspace activity feed", expanded=False):
+        action = st.selectbox(
+            "Filter activity",
+            ["All activity"] + actions,
+            key="workspace_activity_action",
+        )
+        filtered = load_workspace_activity_events(
+            limit=50,
+            action="" if action == "All activity" else action,
+        )
+        if not filtered:
+            st.caption("No workspace activity recorded yet.")
+            return
+        for event in filtered:
+            actor = event.get("username") or "system"
+            target = f" · {event.get('target')}" if event.get("target") else ""
+            st.markdown(f"**{actor}** · {event.get('action', 'activity')}{target}")
+            st.caption(str(event.get("created_at", "unknown time")))
+
+
 def render_account_security() -> None:
     with st.expander("Account security", expanded=False):
         if st.session_state.get("auth_source") != "local":
@@ -5660,6 +5701,7 @@ def main():
         render_workspace_selector()
         render_workspace_collaboration()
         render_notification_center()
+        render_workspace_activity_feed()
         render_account_security()
         render_backup_dashboard()
         render_connector_sync()

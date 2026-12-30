@@ -913,6 +913,42 @@ class DurableStorage:
                     (workspace_id, username, action, target, json.dumps(details or {}, ensure_ascii=False))
                 )
 
+    def list_audit_events(
+        self,
+        workspace_id: str,
+        limit: int = 50,
+        actor: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if not self.postgres_read_enabled:
+            return []
+        self.initialize_schema()
+        clauses = ["workspace_id = %s"]
+        parameters: List[Any] = [workspace_id]
+        if actor:
+            clauses.append("username = %s")
+            parameters.append(actor)
+        if action:
+            clauses.append("action = %s")
+            parameters.append(action)
+        parameters.append(max(1, min(int(limit), 200)))
+        try:
+            with self._connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT username, action, target, details, created_at
+                        FROM app_audit_events
+                        WHERE """ + " AND ".join(clauses) + """
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                        """,
+                        parameters,
+                    )
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as db_error:
+            raise DurableStorageError(f"Could not list workspace audit events: {db_error}") from db_error
+
     def save_processing_job(
         self,
         job_id: str,
