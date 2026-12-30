@@ -11,6 +11,7 @@ from langchain_core.embeddings import Embeddings
 from PIL import Image
 
 import app
+from chat_with_docs.source_preview import build_source_anchor_id
 
 
 class FakeEmbeddings(Embeddings):
@@ -190,6 +191,14 @@ def test_comparison_accepts_the_same_supported_formats_as_uploads():
 def test_hybrid_search_normalizes_and_rejects_blank_queries():
     assert app.normalize_search_query("  payment   terms ") == "payment terms"
     assert app.hybrid_search_documents("missing", "   ") == []
+
+
+def test_source_anchor_ids_are_stable_between_reruns():
+    first = build_source_anchor_id("research", "notes.txt | TXT | Chunk 1", 1)
+    second = build_source_anchor_id("research", "notes.txt | TXT | Chunk 1", 1)
+
+    assert first == second
+    assert first.startswith("source-1-")
 
 
 def test_login_lockout_role_permissions_and_audit_log(monkeypatch, tmp_path):

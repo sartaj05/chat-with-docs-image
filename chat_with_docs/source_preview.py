@@ -1,3 +1,4 @@
+import hashlib
 import re
 import html
 import streamlit as st
@@ -57,6 +58,11 @@ def highlight_text(text: str, query: str):
     return safe_text
 
 
+def build_source_anchor_id(collection: str, label: str, index: int) -> str:
+    fingerprint = hashlib.sha256(f"{collection}|{label}".encode("utf-8")).hexdigest()[:12]
+    return f"source-{index}-{fingerprint}"
+
+
 def render_source_preview(
     docs,
     query: str = "",
@@ -91,7 +97,7 @@ def render_source_preview(
 
         preview = doc.page_content[:1200].strip()
         highlighted_preview = highlight_text(preview, query)
-        anchor_id = f"source-{index}-{abs(hash(label))}"
+        anchor_id = build_source_anchor_id(collection, label, index)
 
         st.markdown(
             f'<a href="#{anchor_id}">↘ Jump to source {index}</a>',
