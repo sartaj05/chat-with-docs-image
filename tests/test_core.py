@@ -236,6 +236,12 @@ def test_file_tags_are_normalized_without_case_duplicates():
     assert app.normalize_file_tags("Finance, finance,  legal\nLEGAL") == ["Finance", "legal"]
 
 
+def test_low_confidence_ocr_requires_review():
+    assert app.ocr_requires_review(69.9)
+    assert not app.ocr_requires_review(70.0)
+    assert not app.ocr_requires_review(None)
+
+
 def test_chat_history_pdf_export_returns_a_pdf(monkeypatch):
     monkeypatch.setattr(app, "get_chat_history", lambda _: [{
         "question": "What is covered?",

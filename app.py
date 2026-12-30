@@ -132,6 +132,7 @@ DEFAULT_OLLAMA_CHAT_MODEL = "llama3.2"
 DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 NO_DOCUMENT_ANSWER = "I could not find this information in the uploaded document."
+OCR_REVIEW_THRESHOLD = float(os.getenv("OCR_REVIEW_THRESHOLD", "70"))
 FILE_CATEGORIES = ["Uncategorized", "Work", "Finance", "Legal", "Research", "Personal", "Other"]
 IMAGE_UPLOAD_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 SUPPORTED_UPLOAD_EXTENSIONS = (".pdf",) + IMAGE_UPLOAD_EXTENSIONS + (".docx", ".txt", ".csv", ".xlsx", ".pptx")
@@ -2130,6 +2131,47 @@ def get_collection_files(collection_name: str) -> List[Dict]:
     return result
 
 
+def ocr_requires_review(confidence: Any, threshold: float = OCR_REVIEW_THRESHOLD) -> bool:
+    try:
+        return confidence is not None and float(confidence) < float(threshold)
+    except (TypeError, ValueError):
+        return False
+
+
+def get_collection_file_text(collection_name: str, file_name: str) -> str:
+    documents = load_documents_json(collection_name)
+    return "\n\n".join(
+        document.page_content
+        for document in documents
+        if document.metadata.get("file_name") == file_name
+    )
+
+
+def save_ocr_correction(collection_name: str, file_name: str, corrected_text: str) -> bool:
+    corrected_text = str(corrected_text or "").strip()
+    if not corrected_text:
+        return False
+    documents = load_documents_json(collection_name)
+    source_document = next(
+        (document for document in documents if document.metadata.get("file_name") == file_name),
+        None,
+    )
+    if source_document is None:
+        return False
+    base_metadata = dict(source_document.metadata)
+    base_metadata["ocr_corrected"] = True
+    base_metadata["ocr_confidence"] = 100.0
+    corrected_documents = split_text_with_metadata(corrected_text, base_metadata)
+    remaining_documents = [
+        document for document in documents if document.metadata.get("file_name") != file_name
+    ]
+    save_documents_json(collection_name, remaining_documents + corrected_documents)
+    registry = load_file_metadata(collection_name)
+    registry.setdefault(file_name, {})["ocr_corrected"] = True
+    save_file_metadata(collection_name, registry)
+    return rebuild_collection_index(collection_name)
+
+
 def normalize_file_tags(tags_text: str) -> List[str]:
     tags = []
     seen = set()
@@ -3630,6 +3672,24 @@ def render_file_manager(collection_name: str):
             if item.get("ocr_table_rows"):
                 ocr_note += f" · {len(item['ocr_table_rows'])} table-like rows"
             st.markdown(f"**{file_name}** · {item['file_type']} · {item['chunks']} chunks{ocr_note}")
+            if ocr_requires_review(item.get("ocr_confidence")):
+                with st.expander(f"Review low-confidence OCR ({item['ocr_confidence']}%)", expanded=False):
+                    corrected_text = st.text_area(
+                        "Correct extracted text before reindexing",
+                        value=get_collection_file_text(collection_name, file_name),
+                        height=220,
+                        key=f"ocr_review_{collection_name}_{index}_{file_name}",
+                    )
+                    if st.button(
+                        "Save OCR correction and reindex",
+                        key=f"ocr_save_{collection_name}_{index}_{file_name}",
+                        use_container_width=True,
+                        disabled=not has_permission("edit"),
+                    ):
+                        if save_ocr_correction(collection_name, file_name, corrected_text):
+                            st.success("OCR correction saved and collection reindexed.")
+                            st.rerun()
+                        st.error("OCR correction could not be saved.")
             category_index = FILE_CATEGORIES.index(item["category"]) if item["category"] in FILE_CATEGORIES else 0
             category = st.selectbox(
                 "Category",
