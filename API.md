@@ -93,6 +93,9 @@ The endpoint validates size and type, skips duplicate content, enforces workspac
 quotas, stages originals in R2, and returns `202 Accepted` with a `job_id`. It
 returns `503` instead of silently falling back when Redis, PostgreSQL, or R2 is
 not configured.
+Clients should send an `Idempotency-Key` header when a request may be retried.
+The same key and payload returns the original response without creating another
+job; reusing a key with a different payload returns `409 Conflict`.
 
 For large files, use the resumable flow:
 

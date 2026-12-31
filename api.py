@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Literal, Optional
 
 import streamlit as st
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
@@ -31,6 +31,12 @@ from chat_with_docs.resumable_uploads import (
     create_session,
     delete_session,
     save_chunk,
+)
+from chat_with_docs.api_idempotency import (
+    get_idempotent_response,
+    idempotency_store_path,
+    request_fingerprint,
+    save_idempotent_response,
 )
 
 
@@ -407,6 +413,7 @@ async def upload_documents(
     ai_provider: str = Form(default="Gemini Cloud"),
     ollama_embedding_model: str = Form(default="nomic-embed-text"),
     layout_aware_ocr: bool = Form(default=False),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> UploadResponse:
     clean_collection = _clean_collection(collection)
@@ -441,17 +448,59 @@ async def upload_documents(
     if validation_errors:
         raise HTTPException(status_code=400, detail=validation_errors)
 
+    clean_idempotency_key = str(idempotency_key or "").strip()
+    if clean_idempotency_key:
+        if len(clean_idempotency_key) > 200:
+            raise HTTPException(status_code=400, detail="Idempotency-Key is too long.")
+        fingerprint = request_fingerprint({
+            "workspace_id": principal.workspace_id,
+            "collection": clean_collection,
+            "provider": ai_provider,
+            "embedding_model": ollama_embedding_model,
+            "layout_aware_ocr": layout_aware_ocr,
+            "files": [
+                {
+                    "name": upload.name,
+                    "size": upload.size,
+                    "sha256": streamlit_app.sha256_bytes(upload.getvalue()),
+                }
+                for upload in uploads
+            ],
+        })
+        try:
+            existing_response = get_idempotent_response(
+                idempotency_store_path(),
+                key=clean_idempotency_key,
+                workspace_id=principal.workspace_id,
+                fingerprint=fingerprint,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if existing_response:
+            return UploadResponse(**existing_response)
+    else:
+        fingerprint = ""
+
     with _workspace_context(principal):
         duplicate_files = streamlit_app.find_duplicate_uploaded_files(clean_collection, uploads)
         selected = [upload for upload in uploads if upload.name not in duplicate_files]
         if not selected:
-            return UploadResponse(
+            response = UploadResponse(
                 workspace_id=principal.workspace_id,
                 collection=clean_collection,
                 status="skipped",
                 duplicate_files=duplicate_files,
                 message="All uploaded files were already indexed; no job was queued.",
             )
+            if clean_idempotency_key:
+                save_idempotent_response(
+                    idempotency_store_path(),
+                    key=clean_idempotency_key,
+                    workspace_id=principal.workspace_id,
+                    fingerprint=fingerprint,
+                    response=response.model_dump(),
+                )
+            return response
         try:
             streamlit_app.durable_storage.enforce_upload_quota(
                 principal.workspace_id,
@@ -506,7 +555,7 @@ async def upload_documents(
         except Exception:
             pass
 
-    return UploadResponse(
+    response = UploadResponse(
         workspace_id=principal.workspace_id,
         collection=clean_collection,
         status="queued",
@@ -515,6 +564,15 @@ async def upload_documents(
         duplicate_files=duplicate_files,
         message="Files accepted and queued for background processing.",
     )
+    if clean_idempotency_key:
+        save_idempotent_response(
+            idempotency_store_path(),
+            key=clean_idempotency_key,
+            workspace_id=principal.workspace_id,
+            fingerprint=fingerprint,
+            response=response.model_dump(),
+        )
+    return response
 
 
 @app_api.post(

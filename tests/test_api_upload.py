@@ -147,3 +147,40 @@ def test_resumable_api_upload_completes_into_the_background_queue(monkeypatch, t
     )
     assert completed.status_code == 202
     assert completed.json()["job_id"] == "resumable-job"
+
+
+def test_api_upload_idempotency_replays_without_a_second_job(monkeypatch, tmp_path):
+    _configure_api_key(monkeypatch)
+    monkeypatch.setenv("API_IDEMPOTENCY_STORE_FILE", str(tmp_path / "idempotency.json"))
+    monkeypatch.setattr(api.streamlit_app, "queue_storage_ready", lambda: True)
+    monkeypatch.setattr(api.streamlit_app, "find_duplicate_uploaded_files", lambda _collection, _files: {})
+    monkeypatch.setattr(api.streamlit_app, "persist_uploaded_source", lambda upload, _collection: f"sources/{upload.name}")
+    monkeypatch.setattr(api.streamlit_app.durable_storage, "enforce_upload_quota", lambda *args, **kwargs: {})
+    monkeypatch.setattr(api.streamlit_app.durable_storage, "save_processing_job", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api.streamlit_app, "audit_event", lambda *args, **kwargs: None)
+    jobs = []
+    monkeypatch.setattr(api.streamlit_app, "enqueue_document_processing", lambda payload: jobs.append(payload) or "idempotent-job")
+    client = TestClient(api.app)
+    headers = {"X-API-Key": "test-key", "Idempotency-Key": "upload-1"}
+
+    first = client.post(
+        "/api/v1/collections/research/documents/upload",
+        headers=headers,
+        files=[("files", ("notes.txt", b"same", "text/plain"))],
+    )
+    second = client.post(
+        "/api/v1/collections/research/documents/upload",
+        headers=headers,
+        files=[("files", ("notes.txt", b"same", "text/plain"))],
+    )
+    changed = client.post(
+        "/api/v1/collections/research/documents/upload",
+        headers=headers,
+        files=[("files", ("notes.txt", b"different", "text/plain"))],
+    )
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert first.json()["job_id"] == second.json()["job_id"]
+    assert len(jobs) == 1
+    assert changed.status_code == 409
