@@ -43,3 +43,19 @@ RESPONSIVE_CSS = """
 }
 </style>
 """
+
+
+ACCESSIBILITY_CSS = """
+<style>
+/* Keyboard focus, motion, and contrast defaults for WCAG-oriented operation. */
+:focus-visible { outline: 3px solid #2563eb !important; outline-offset: 2px !important; }
+button, [role="button"], input, textarea, select { min-height: 2.5rem; }
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
+}
+@media (forced-colors: active) {
+    * { forced-color-adjust: auto; }
+    :focus-visible { outline: 2px solid CanvasText !important; }
+}
+</style>
+"""

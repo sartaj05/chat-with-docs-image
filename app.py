@@ -131,7 +131,7 @@ from chat_with_docs.metadata_migrations import (
     normalize_search_filters,
 )
 from chat_with_docs.system_settings import load_system_settings, save_system_settings
-from chat_with_docs.ui_theme import RESPONSIVE_CSS, theme_css
+from chat_with_docs.ui_theme import ACCESSIBILITY_CSS, RESPONSIVE_CSS, theme_css
 from chat_with_docs.connector_scheduler import (
     get_sync_schedule,
     mark_sync_completed,
@@ -819,6 +819,7 @@ def apply_custom_css():
     )
     st.markdown(theme_css(st.session_state.get("theme", "light")), unsafe_allow_html=True)
     st.markdown(RESPONSIVE_CSS, unsafe_allow_html=True)
+    st.markdown(ACCESSIBILITY_CSS, unsafe_allow_html=True)
 
 
 def initialize_session_state():

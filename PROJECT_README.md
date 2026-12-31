@@ -171,6 +171,13 @@ optional external-provider checks that require live Gemini or Ollama services.
 - Share links are hashed, expiring, revocable, and permission-aware.
 - Production should use OIDC instead of local authentication.
 
+## Accessibility
+
+The UI includes visible keyboard focus rings, reduced-motion support, forced-
+colors support, and touch-friendly control sizing. Test keyboard navigation and
+screen-reader labels in the target browser before claiming formal WCAG
+conformance for a deployment.
+
 ## Launch status
 
 The project is feature-complete for the current launch scope. The remaining work
