@@ -73,6 +73,7 @@ from chat_with_docs.observability import (
     record_model_usage,
     set_observability_context,
 )
+from chat_with_docs.ai_failover import ProviderCircuitBreaker, configured_fallback
 from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
@@ -3358,6 +3359,28 @@ def get_ai_provider() -> str:
     return st.session_state.get("ai_provider", AI_GEMINI)
 
 
+_AI_CIRCUIT_BREAKER = ProviderCircuitBreaker(
+    failure_threshold=int(os.getenv("AI_PROVIDER_FAILURE_THRESHOLD", "3") or 3),
+    cooldown_seconds=float(os.getenv("AI_PROVIDER_COOLDOWN_SECONDS", "60") or 60),
+)
+
+
+def run_ai_with_failover(operation):
+    """Run one AI operation and retry it with the configured fallback provider."""
+    primary = get_ai_provider()
+    fallback = configured_fallback(primary)
+
+    def call_for_provider(provider):
+        previous = st.session_state.get("ai_provider", AI_GEMINI)
+        st.session_state.ai_provider = provider
+        try:
+            return operation()
+        finally:
+            st.session_state.ai_provider = previous
+
+    return _AI_CIRCUIT_BREAKER.run(primary, fallback, call_for_provider)
+
+
 def get_provider_configuration_error(provider: Optional[str] = None) -> Optional[str]:
     selected_provider = provider or get_ai_provider()
     if selected_provider == AI_OLLAMA:
@@ -4737,15 +4760,18 @@ def summarize_documents(
         "long": "Write a detailed summary with important explanations and structure."
     }
     try:
-        chain = initialize_summary_chain()
-        response = chain(
-            {
-                "input_documents": prepare_citation_documents(docs),
-                "instruction": user_instruction,
-                "summary_length_instruction": length_mapping.get(summary_length, length_mapping["short"])
-            },
-            return_only_outputs=True
-        )
+        def generate_summary():
+            chain = initialize_summary_chain()
+            return chain(
+                {
+                    "input_documents": prepare_citation_documents(docs),
+                    "instruction": user_instruction,
+                    "summary_length_instruction": length_mapping.get(summary_length, length_mapping["short"])
+                },
+                return_only_outputs=True
+            )
+
+        response = run_ai_with_failover(generate_summary)
         return response["output_text"], docs
     except Exception as e:
         capture_exception(e, operation="summary_generation", collection_name=collection_name)
@@ -4778,22 +4804,23 @@ def answer_user_question(
         return NO_DOCUMENT_ANSWER, []
 
     try:
-        chain = initialize_qa_chain()
+        def generate_answer():
+            chain = initialize_qa_chain()
+            chat_history = get_chat_history(collection_name)
+            chat_memory = build_semantic_chat_context(
+                history=chat_history,
+                max_messages=5
+            )
+            return chain(
+                {
+                    "input_documents": prepare_citation_documents(docs),
+                    "question": user_question,
+                    "chat_memory": chat_memory
+                },
+                return_only_outputs=True
+            )
 
-        chat_history = get_chat_history(collection_name)
-        chat_memory = build_semantic_chat_context(
-            history=chat_history,
-            max_messages=5
-        )
-
-        response = chain(
-            {
-                "input_documents": prepare_citation_documents(docs),
-                "question": user_question,
-                "chat_memory": chat_memory
-            },
-            return_only_outputs=True
-        )
+        response = run_ai_with_failover(generate_answer)
 
         return response["output_text"], docs
 

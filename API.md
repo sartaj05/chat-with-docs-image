@@ -109,6 +109,11 @@ invalid PDF, image, or Office magic bytes are rejected with `422`. Set
 `REQUIRE_MALWARE_SCAN=true` in production and add a managed antivirus or ClamAV
 layer for defence in depth.
 
+AI requests support provider failover with `AI_PROVIDER_FALLBACK` (for example,
+`Ollama Offline`) and a circuit breaker controlled by
+`AI_PROVIDER_FAILURE_THRESHOLD` and `AI_PROVIDER_COOLDOWN_SECONDS`. A fallback
+is attempted only after the primary operation raises an error.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,
