@@ -51,6 +51,17 @@ X-API-Key: YOUR_CONFIGURED_API_KEY
 API keys are configured through `API_KEYS_JSON`. Each key maps to a username,
 workspace ID, and role. The key determines the workspace; clients cannot switch
 workspace by changing a request parameter. Every request is rate-limited by key.
+For production key rotation, use the hashed lifecycle store:
+
+```bash
+python -m scripts.manage_api_keys create --username api-user --workspace-id api-user --role viewer --expires-days 90
+python -m scripts.manage_api_keys list
+python -m scripts.manage_api_keys revoke key_12345678
+python -m scripts.manage_api_keys rotate key_12345678 --expires-days 90
+```
+
+The raw key is printed only during creation/rotation; the store keeps only its
+SHA-256 digest and records expiry, revocation, and last-use timestamps.
 
 ### `GET /api/v1/me`
 

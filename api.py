@@ -19,6 +19,12 @@ from pydantic import BaseModel, Field
 
 import app as streamlit_app
 from chat_with_docs.security_controls import SlidingWindowRateLimiter
+from chat_with_docs.api_keys import (
+    api_key_store_path,
+    load_api_key_records,
+    resolve_api_key,
+    touch_api_key,
+)
 
 
 API_VERSION = "v1"
@@ -36,6 +42,7 @@ class ApiPrincipal:
     username: str
     workspace_id: str
     role: str
+    key_id: str = "env"
 
 
 class SourceResult(BaseModel):
@@ -125,16 +132,27 @@ def _parse_api_keys() -> List[ApiPrincipal]:
     {"raw-api-key": {"username": "alice", "workspace_id": "alice", "role": "viewer"}}
     """
 
+    stored_principals: List[ApiPrincipal] = []
+    for record in load_api_key_records(api_key_store_path(), include_revoked=False):
+        stored_principals.append(
+            ApiPrincipal(
+                key_digest=str(record.get("key_digest", "")),
+                username=str(record.get("username", "")),
+                workspace_id=str(record.get("workspace_id", "")),
+                role=str(record.get("role", "viewer")),
+                key_id=str(record.get("key_id", "stored")),
+            )
+        )
     raw = os.getenv("API_KEYS_JSON", "").strip()
     if not raw:
-        return []
+        return stored_principals
     try:
         records = json.loads(raw)
     except json.JSONDecodeError:
-        return []
+        return stored_principals
     if not isinstance(records, dict):
-        return []
-    principals = []
+        return stored_principals
+    principals = list(stored_principals)
     for raw_key, details in records.items():
         if not isinstance(details, dict) or not str(raw_key).strip():
             continue
@@ -149,6 +167,7 @@ def _parse_api_keys() -> List[ApiPrincipal]:
                 username=username,
                 workspace_id=workspace_id,
                 role=role,
+                key_id=str(details.get("key_id", "env")),
             )
         )
     return principals
@@ -167,6 +186,11 @@ def authenticate_api_key(api_key: Optional[str] = Depends(API_KEY_HEADER)) -> Ap
     )
     if principal is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
+    if principal.key_id != "env":
+        stored = resolve_api_key(api_key_store_path(), api_key)
+        if stored is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired API key.")
+        touch_api_key(api_key_store_path(), api_key)
     if not _rate_limit.allow(principal.key_digest):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="API rate limit exceeded.")
     return principal
