@@ -1,6 +1,7 @@
 import json
 
 from fastapi.testclient import TestClient
+from langchain_core.documents import Document
 
 import api
 
@@ -44,3 +45,27 @@ def test_api_collection_listing_uses_the_api_key_workspace(monkeypatch):
     assert response.json()["collections"] == ["default", "research"]
     assert observed == {"username": "alice", "workspace_id": "workspace-a"}
     assert api.streamlit_app.st.session_state.get("authenticated_user") is None
+
+
+def test_api_collection_documents_support_pagination_and_filters(monkeypatch):
+    monkeypatch.setenv(
+        "API_KEYS_JSON",
+        json.dumps({"test-key": {"username": "alice", "workspace_id": "workspace-a", "role": "viewer"}}),
+    )
+    monkeypatch.setattr(api.streamlit_app, "list_collections", lambda: ["research"])
+    monkeypatch.setattr(
+        api.streamlit_app,
+        "load_documents_json",
+        lambda _collection: [
+            Document(page_content="a", metadata={"file_name": "alpha.txt", "file_type": "TXT", "category": "Research", "tags": ["important"], "updated_at": "2026-12-30T10:00:00Z"}),
+            Document(page_content="b", metadata={"file_name": "beta.pdf", "file_type": "PDF", "category": "Legal", "tags": ["contract"], "updated_at": "2026-12-31T10:00:00Z"}),
+        ],
+    )
+    response = TestClient(api.app).get(
+        "/api/v1/collections/research/documents?offset=0&limit=1&file_type=PDF",
+        headers={"X-API-Key": "test-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["documents"][0]["file_name"] == "beta.pdf"

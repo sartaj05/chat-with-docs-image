@@ -71,10 +71,13 @@ Returns the authenticated username, workspace ID, role, and API version.
 
 Lists collections visible to the API key's workspace.
 
-### `GET /api/v1/collections/{collection}/documents?limit=100`
+### `GET /api/v1/collections/{collection}/documents?offset=0&limit=100`
 
 Returns a bounded file-level document inventory with file name, type, chunk count,
-and a short preview. It does not return another workspace's data.
+and a short preview. It includes `total`, `offset`, `limit`, and `has_more` for
+pagination. Optional filters include `file_type`, `filename_contains`, `category`,
+`tag`, `date_from`, `date_to`, and `sort_order`. It does not return another
+workspace's data.
 
 ### `POST /api/v1/collections/{collection}/documents/upload`
 
@@ -147,6 +150,10 @@ Searches the selected collection with the app's hybrid retrieval. Set `scope` to
 
 The response contains `results` with source file, chunk/page metadata, content
 snippets, scores, and a citation label.
+
+Search accepts typed advanced filters for file type, filename, category, tag, date
+range, size range, OCR confidence, connector source, and sort order. These can be
+sent as top-level request fields or inside the `filters` object.
 
 ### `POST /api/v1/summaries`
 

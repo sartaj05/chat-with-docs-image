@@ -75,6 +75,17 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=8, ge=1, le=50)
     scope: Literal["collection", "workspace"] = "collection"
     filters: Dict[str, Any] = Field(default_factory=dict)
+    file_type: Optional[str] = None
+    filename_contains: Optional[str] = None
+    category: Optional[str] = None
+    tag: Optional[str] = None
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    min_size_mb: Optional[float] = Field(default=None, ge=0)
+    max_size_mb: Optional[float] = Field(default=None, ge=0)
+    min_ocr_confidence: Optional[float] = Field(default=None, ge=0, le=100)
+    connector_source: Optional[str] = None
+    sort_order: Optional[Literal["Relevance", "Newest first", "Oldest first", "Filename A-Z"]] = None
 
 
 class SearchResponse(BaseModel):
@@ -152,6 +163,16 @@ class ResumableCompleteRequest(BaseModel):
     ai_provider: str = streamlit_app.AI_GEMINI
     ollama_embedding_model: str = "nomic-embed-text"
     layout_aware_ocr: bool = False
+
+
+class CollectionDocumentsResponse(BaseModel):
+    workspace_id: str
+    collection: str
+    offset: int
+    limit: int
+    total: int
+    has_more: bool
+    documents: List[Dict[str, Any]]
 
 
 class _ApiUpload(io.BytesIO):
@@ -331,12 +352,24 @@ def collections(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict
         return {"workspace_id": principal.workspace_id, "collections": streamlit_app.list_collections()}
 
 
-@app_api.get("/api/v1/collections/{collection}/documents", tags=["documents"])
+@app_api.get(
+    "/api/v1/collections/{collection}/documents",
+    response_model=CollectionDocumentsResponse,
+    tags=["documents"],
+)
 def collection_documents(
     collection: str,
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=1000),
+    file_type: Optional[str] = Query(default=None),
+    filename_contains: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    tag: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    sort_order: Literal["Newest first", "Oldest first", "Filename A-Z"] = Query(default="Filename A-Z"),
     principal: ApiPrincipal = Depends(authenticate_api_key),
-) -> Dict[str, Any]:
+) -> CollectionDocumentsResponse:
     clean_collection = _ensure_scope(principal, collection, "collection")
     with _workspace_context(principal):
         documents = streamlit_app.load_documents_json(clean_collection)
@@ -351,14 +384,52 @@ def collection_documents(
                     "file_type": str(metadata.get("file_type", "Unknown")),
                     "chunks": 0,
                     "preview": str(document.page_content)[:1000],
+                    "category": str(metadata.get("category", "Uncategorized")),
+                    "tags": metadata.get("tags", []),
+                    "updated_at": str(metadata.get("updated_at", "")),
+                    "connector_provider": str(metadata.get("connector_provider", "local")),
+                    "ocr_confidence": metadata.get("ocr_confidence"),
                 },
             )
             item["chunks"] += 1
-        return {
-            "workspace_id": principal.workspace_id,
-            "collection": clean_collection,
-            "documents": list(files.values())[:limit],
-        }
+        records = list(files.values())
+        if file_type:
+            records = [item for item in records if item["file_type"].casefold() == file_type.casefold()]
+        if filename_contains:
+            needle = filename_contains.casefold()
+            records = [item for item in records if needle in item["file_name"].casefold()]
+        if category:
+            records = [item for item in records if item["category"].casefold() == category.casefold()]
+        if tag:
+            needle = tag.casefold()
+            records = [
+                item for item in records
+                if needle in (
+                    [str(item["tags"])]
+                    if isinstance(item["tags"], str)
+                    else [str(value) for value in item["tags"]]
+                )
+            ]
+        if date_from:
+            records = [item for item in records if item["updated_at"][:10] >= date_from]
+        if date_to:
+            records = [item for item in records if item["updated_at"][:10] <= date_to]
+        if sort_order == "Newest first":
+            records.sort(key=lambda item: item["updated_at"], reverse=True)
+        elif sort_order == "Oldest first":
+            records.sort(key=lambda item: item["updated_at"] or "9999-12-31")
+        else:
+            records.sort(key=lambda item: item["file_name"].casefold())
+        total = len(records)
+        return CollectionDocumentsResponse(
+            workspace_id=principal.workspace_id,
+            collection=clean_collection,
+            offset=offset,
+            limit=limit,
+            total=total,
+            has_more=offset + limit < total,
+            documents=records[offset:offset + limit],
+        )
 
 
 def _job_response(principal: ApiPrincipal, job_id: str) -> JobResponse:
@@ -729,6 +800,14 @@ def cancel_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_k
 def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticate_api_key)) -> SearchResponse:
     clean_collection = _ensure_scope(principal, request.collection, request.scope)
     search_mode = streamlit_app.SEARCH_ALL_COLLECTIONS if request.scope == "workspace" else streamlit_app.SEARCH_CURRENT_COLLECTION
+    filters = dict(request.filters)
+    for key in (
+        "file_type", "filename_contains", "category", "tag", "date_from", "date_to",
+        "min_size_mb", "max_size_mb", "min_ocr_confidence", "connector_source", "sort_order",
+    ):
+        value = getattr(request, key)
+        if value is not None and value != "":
+            filters[key] = value
     with _workspace_context(principal):
         try:
             documents = streamlit_app.search_documents(
@@ -736,7 +815,7 @@ def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticat
                 request.query,
                 search_mode,
                 k=request.limit,
-                filters=request.filters,
+                filters=filters,
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail=f"Search unavailable: {error}") from error
