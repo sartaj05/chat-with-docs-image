@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import smtplib
 import time
+from urllib.parse import quote
 from pathlib import PurePosixPath
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -135,6 +136,12 @@ from chat_with_docs.connector_scheduler import (
     sync_is_due,
 )
 from chat_with_docs.connector_tokens import save_connector_token, token_vault_available
+from chat_with_docs.auth_tokens import (
+    generate_auth_token,
+    token_digest,
+    token_expiry,
+    valid_email,
+)
 
 load_dotenv()
 initialize_observability("web")
@@ -281,6 +288,8 @@ SESSION_TTL_SECONDS = read_positive_int_env("SESSION_TTL_SECONDS", 8 * 60 * 60)
 LOGIN_MAX_ATTEMPTS = read_positive_int_env("LOGIN_MAX_ATTEMPTS", 5)
 LOGIN_LOCKOUT_SECONDS = read_positive_int_env("LOGIN_LOCKOUT_SECONDS", 15 * 60)
 ALLOW_LOCAL_AUTH = os.getenv("ALLOW_LOCAL_AUTH", "1").strip().lower() not in {"0", "false", "no"}
+EMAIL_VERIFICATION_TTL_SECONDS = read_positive_int_env("EMAIL_VERIFICATION_TTL_SECONDS", 24 * 60 * 60)
+PASSWORD_RESET_TTL_SECONDS = read_positive_int_env("PASSWORD_RESET_TTL_SECONDS", 60 * 60)
 AUTH_RATE_LIMITER = SlidingWindowRateLimiter(
     read_positive_int_env("AUTH_RATE_LIMIT_PER_MINUTE", 10),
     60,
@@ -948,10 +957,30 @@ def initialize_auth_database():
             CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY,
                 password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                email_verified INTEGER NOT NULL DEFAULT 1,
+                verification_token_hash TEXT,
+                verification_expires_at REAL,
+                reset_token_hash TEXT,
+                reset_expires_at REAL
             )
             """
         )
+        user_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()
+        }
+        migrations = {
+            "email": "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''",
+            "email_verified": "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1",
+            "verification_token_hash": "ALTER TABLE users ADD COLUMN verification_token_hash TEXT",
+            "verification_expires_at": "ALTER TABLE users ADD COLUMN verification_expires_at REAL",
+            "reset_token_hash": "ALTER TABLE users ADD COLUMN reset_token_hash TEXT",
+            "reset_expires_at": "ALTER TABLE users ADD COLUMN reset_expires_at REAL",
+        }
+        for column, statement in migrations.items():
+            if column not in user_columns:
+                connection.execute(statement)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS user_security (
@@ -2041,10 +2070,17 @@ def expire_local_session_if_needed() -> bool:
 def load_users() -> Dict:
     initialize_auth_database()
     with sqlite3.connect(AUTH_DB) as connection:
-        rows = connection.execute("SELECT username, password_hash, created_at FROM users").fetchall()
+        rows = connection.execute(
+            "SELECT username, password_hash, created_at, email, email_verified FROM users"
+        ).fetchall()
     return {
-        username: {"password_hash": password_hash, "created_at": created_at}
-        for username, password_hash, created_at in rows
+        username: {
+            "password_hash": password_hash,
+            "created_at": created_at,
+            "email": email or "",
+            "email_verified": bool(email_verified),
+        }
+        for username, password_hash, created_at, email, email_verified in rows
     }
 
 
@@ -2061,25 +2097,186 @@ def migrate_legacy_collections(username: str):
             shutil.copytree(source, target)
 
 
-def register_user(username: str, password: str) -> Tuple[bool, str]:
+def _auth_action_url(parameter: str, raw_token: str) -> str:
+    base_url = os.getenv("APP_BASE_URL", "http://localhost:8501").strip().rstrip("/")
+    return f"{base_url}/?{parameter}={quote(raw_token)}"
+
+
+def register_user(username: str, password: str, email: str = "") -> Tuple[bool, str]:
     username = sanitize_collection_name(username)
+    email = str(email or "").strip().casefold()
     if len(username) < 3:
         return False, "Username must contain at least 3 letters or numbers."
     if len(password) < 6:
         return False, "Password must contain at least 6 characters."
+    if email and not valid_email(email):
+        return False, "Enter a valid email address or leave email blank for local-only sign-in."
     initialize_auth_database()
+    verification_token = generate_auth_token() if email else ""
     try:
         with sqlite3.connect(AUTH_DB) as connection:
             connection.execute(
-                "INSERT INTO users(username, password_hash, created_at) VALUES (?, ?, ?)",
-                (username, hash_password(password), datetime.now().isoformat(timespec="seconds"))
+                """
+                INSERT INTO users(
+                    username, password_hash, created_at, email, email_verified,
+                    verification_token_hash, verification_expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    username,
+                    hash_password(password),
+                    datetime.now().isoformat(timespec="seconds"),
+                    email,
+                    0 if email else 1,
+                    token_digest(verification_token) if verification_token else None,
+                    token_expiry("EMAIL_VERIFICATION_TTL_SECONDS", EMAIL_VERIFICATION_TTL_SECONDS)
+                    if verification_token else None,
+                )
             )
             connection.commit()
     except sqlite3.IntegrityError:
         return False, "That username already exists."
     audit_event("account_created", username=username)
     migrate_legacy_collections(username)
+    if email:
+        verification_url = _auth_action_url("verify_email", verification_token)
+        delivery_message = (
+            f"Please verify your email using this link:\n{verification_url}"
+        )
+        sent = False
+        if smtp_configured():
+            try:
+                sent = send_notification_email(
+                    email,
+                    "Verify your Chat With Docs account",
+                    delivery_message,
+                )
+            except (OSError, smtplib.SMTPException):
+                sent = False
+        audit_event(
+            "email_verification_requested",
+            username=username,
+            details={"email_delivery_configured": sent},
+        )
+        if sent:
+            return True, "Account created. Check your email to verify the account before signing in."
+        return True, (
+            "Account created, but email delivery is not configured. Set SMTP_HOST and SMTP_FROM, "
+            "then use the verification link flow again."
+        )
     return True, "Account created."
+
+
+def verify_email_token(raw_token: str) -> Tuple[bool, str]:
+    token = str(raw_token or "").strip()
+    if not token:
+        return False, "The email verification link is invalid."
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        row = connection.execute(
+            """
+            SELECT username FROM users
+            WHERE verification_token_hash = ? AND verification_expires_at > ?
+            """,
+            (token_digest(token), time.time()),
+        ).fetchone()
+        if not row:
+            return False, "The email verification link is invalid or expired."
+        connection.execute(
+            """
+            UPDATE users SET email_verified = 1,
+                verification_token_hash = NULL, verification_expires_at = NULL
+            WHERE username = ?
+            """,
+            (row[0],),
+        )
+        connection.commit()
+    audit_event("email_verified", username=row[0])
+    return True, "Email verified. You can now sign in."
+
+
+def request_password_reset(identifier: str) -> str:
+    """Issue a reset email without revealing whether an account exists."""
+
+    identifier = str(identifier or "").strip()
+    clean_username = sanitize_collection_name(identifier)
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        row = connection.execute(
+            """
+            SELECT username, email FROM users
+            WHERE username = ? OR lower(email) = lower(?)
+            LIMIT 1
+            """,
+            (clean_username, identifier.casefold()),
+        ).fetchone()
+        if row and row[1]:
+            raw_token = generate_auth_token()
+            connection.execute(
+                """
+                UPDATE users SET reset_token_hash = ?, reset_expires_at = ?
+                WHERE username = ?
+                """,
+                (
+                    token_digest(raw_token),
+                    token_expiry("PASSWORD_RESET_TTL_SECONDS", PASSWORD_RESET_TTL_SECONDS),
+                    row[0],
+                ),
+            )
+            connection.commit()
+            reset_url = _auth_action_url("reset_token", raw_token)
+            try:
+                if smtp_configured():
+                    send_notification_email(
+                        row[1],
+                        "Reset your Chat With Docs password",
+                        f"Reset your password using this link (valid for one hour):\n{reset_url}",
+                    )
+            except (OSError, smtplib.SMTPException):
+                pass
+            audit_event("password_reset_requested", username=row[0])
+    return "If an account matches that information, a password reset email has been sent."
+
+
+def reset_password_with_token(
+    raw_token: str,
+    new_password: str,
+    confirm_password: str,
+) -> Tuple[bool, str]:
+    if new_password != confirm_password:
+        return False, "Passwords do not match."
+    if len(new_password) < 8:
+        return False, "New password must contain at least 8 characters."
+    token = str(raw_token or "").strip()
+    initialize_auth_database()
+    with sqlite3.connect(AUTH_DB) as connection:
+        row = connection.execute(
+            """
+            SELECT username FROM users
+            WHERE reset_token_hash = ? AND reset_expires_at > ?
+            """,
+            (token_digest(token), time.time()),
+        ).fetchone()
+        if not row:
+            return False, "The password reset link is invalid or expired."
+        connection.execute(
+            """
+            UPDATE users SET password_hash = ?, reset_token_hash = NULL,
+                reset_expires_at = NULL
+            WHERE username = ?
+            """,
+            (hash_password(new_password), row[0]),
+        )
+        connection.execute(
+            """
+            UPDATE user_security SET failed_attempts = 0, locked_until = NULL
+            WHERE username = ?
+            """,
+            (row[0],),
+        )
+        connection.commit()
+    audit_event("password_reset_completed", username=row[0])
+    return True, "Password reset successfully. You can now sign in."
 
 
 def change_local_password(current_password: str, new_password: str, confirm_password: str) -> Tuple[bool, str]:
@@ -2127,6 +2324,41 @@ def get_oidc_claims() -> Dict[str, str]:
 def get_oidc_user() -> str:
     claims = get_oidc_claims()
     return sanitize_collection_name(claims.get("identity", "")) if claims else ""
+
+
+def render_auth_action() -> bool:
+    """Handle email links before rendering the normal sign-in gate."""
+
+    verification_token = str(st.query_params.get("verify_email", "")).strip()
+    if verification_token:
+        success, message = verify_email_token(verification_token)
+        st.success(message) if success else st.error(message)
+        st.query_params.clear()
+
+    reset_token = str(
+        st.query_params.get("reset_token", st.session_state.get("pending_reset_token", ""))
+    ).strip()
+    if not reset_token:
+        return False
+    st.markdown("## 🔑 Reset your password")
+    st.caption("This one-time link expires automatically after a short period.")
+    with st.form("password_reset_form"):
+        new_password = st.text_input("New password", type="password")
+        confirm_password = st.text_input("Confirm new password", type="password")
+        submitted = st.form_submit_button("Reset password", use_container_width=True)
+    if submitted:
+        success, message = reset_password_with_token(
+            reset_token,
+            new_password,
+            confirm_password,
+        )
+        if success:
+            st.success(message)
+            st.session_state.pending_reset_token = None
+            st.query_params.clear()
+        else:
+            st.error(message)
+    return True
 
 
 def render_auth_gate() -> bool:
@@ -2190,16 +2422,20 @@ def render_auth_gate() -> bool:
                 if remaining:
                     st.error(f"Too many failed attempts. Try again in about {remaining // 60 + 1} minutes.")
                 elif clean_username in users and verify_password(password, users[clean_username].get("password_hash", "")):
-                    record_login_success(clean_username)
-                    set_authenticated_user(
-                        clean_username,
-                        "local",
-                        subject=f"local:{clean_username}",
-                        email=clean_username,
-                        display_name=clean_username,
-                    )
-                    st.session_state.active_collection = DEFAULT_COLLECTION
-                    st.rerun()
+                    account = users[clean_username]
+                    if account.get("email") and not account.get("email_verified", False):
+                        st.error("Verify your email before signing in.")
+                    else:
+                        record_login_success(clean_username)
+                        set_authenticated_user(
+                            clean_username,
+                            "local",
+                            subject=f"local:{clean_username}",
+                            email=account.get("email") or clean_username,
+                            display_name=clean_username,
+                        )
+                        st.session_state.active_collection = DEFAULT_COLLECTION
+                        st.rerun()
                 else:
                     lockout_remaining = record_login_failure(clean_username)
                     if lockout_remaining:
@@ -2207,9 +2443,17 @@ def render_auth_gate() -> bool:
                     else:
                         st.error("Invalid username or password.")
 
+        with st.expander("Forgot password?", expanded=False):
+            with st.form("password_reset_request_form"):
+                reset_identifier = st.text_input("Username or email")
+                reset_submitted = st.form_submit_button("Email reset link", use_container_width=True)
+            if reset_submitted:
+                st.info(request_password_reset(reset_identifier))
+
     with register_tab:
         with st.form("register_form"):
             new_username = st.text_input("New username", key="register_username")
+            new_email = st.text_input("Email (optional; required for verification/reset)", key="register_email")
             new_password = st.text_input("New password", type="password", key="register_password")
             confirm_password = st.text_input("Confirm password", type="password", key="register_confirm")
             submitted = st.form_submit_button("Create account", use_container_width=True)
@@ -2219,11 +2463,14 @@ def render_auth_gate() -> bool:
             elif new_password != confirm_password:
                 st.error("Passwords do not match.")
             else:
-                success, message = register_user(new_username, new_password)
+                success, message = register_user(new_username, new_password, new_email)
                 if success:
-                    set_authenticated_user(new_username, "local")
-                    st.session_state.active_collection = DEFAULT_COLLECTION
-                    st.rerun()
+                    if new_email.strip():
+                        st.success(message)
+                    else:
+                        set_authenticated_user(new_username, "local")
+                        st.session_state.active_collection = DEFAULT_COLLECTION
+                        st.rerun()
                 else:
                     st.error(message)
     return False
@@ -5918,6 +6165,8 @@ def main():
     apply_custom_css()
     render_security_metadata()
     render_startup_configuration_status()
+    if render_auth_action():
+        return
     if not render_auth_gate():
         return
     set_observability_context(
