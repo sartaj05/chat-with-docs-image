@@ -31,6 +31,7 @@ def save_sync_schedule(
     interval_minutes: int,
     enabled: bool = True,
     last_sync_at: str = "",
+    workspace_id: str = "",
 ) -> Dict[str, Any]:
     records = load_sync_schedule(path)
     record = {
@@ -39,6 +40,7 @@ def save_sync_schedule(
         "interval_minutes": max(5, min(int(interval_minutes), 7 * 24 * 60)),
         "enabled": bool(enabled),
         "last_sync_at": str(last_sync_at or ""),
+        "workspace_id": str(workspace_id or ""),
         "updated_at": utc_now_iso(),
     }
     records = [

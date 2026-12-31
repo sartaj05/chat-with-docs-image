@@ -129,6 +129,28 @@ When REDIS_URL is empty, the app keeps the synchronous processing path for local
 
 The worker retries failed jobs according to RQ_MAX_RETRIES (default 2). The Upload Center shows queued, processing, completed, and failed states and provides a retry action for failed jobs.
 
+### Background connector scheduler
+
+OAuth connector schedules are processed by a separate worker command, so sync does
+not depend on a browser tab being open. Set `CONNECTOR_TOKEN_ENCRYPTION_KEY` on
+both the web service and scheduler worker. Generate it once with:
+
+    python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+The web service encrypts provider tokens in each workspace's `connector_tokens.json`.
+Run one pass from cron or Render Cron:
+
+    python -m scripts.run_connector_scheduler --once
+
+For a long-running background worker, use:
+
+    python -m scripts.run_connector_scheduler --loop-seconds 60
+
+The scheduler refreshes expired OAuth tokens when a refresh token is available,
+syncs only files changed since the last successful run, and records a per-workspace
+schedule cursor. Keep the encryption key stable; rotating it requires reconnecting
+the affected providers.
+
 Render background workers are long-running queue consumers; the worker and web service should be deployed in the same region as the Key Value instance so they can use its internal connection URL. See the [Render Blueprint reference](https://render.com/docs/blueprint-spec), [background worker guide](https://render.com/docs/background-workers), and [Key Value guide](https://render.com/docs/key-value).
 
 ## Monitoring and usage telemetry

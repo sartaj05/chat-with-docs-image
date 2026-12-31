@@ -134,6 +134,7 @@ from chat_with_docs.connector_scheduler import (
     save_sync_schedule,
     sync_is_due,
 )
+from chat_with_docs.connector_tokens import save_connector_token, token_vault_available
 
 load_dotenv()
 initialize_observability("web")
@@ -181,6 +182,7 @@ SHARE_LINKS_JSON = "share_links.json"
 NOTIFICATIONS_JSON = "notifications.json"
 MODEL_USAGE_JSON = "model_usage.json"
 CONNECTOR_SYNC_STATE_JSON = "connector_sync_state.json"
+CONNECTOR_TOKEN_VAULT_JSON = "connector_tokens.json"
 NOTIFICATION_PREFERENCES_JSON = "notification_preferences.json"
 SYSTEM_SETTINGS_JSON = "system_settings.json"
 
@@ -1706,7 +1708,8 @@ def render_connector_sync() -> None:
     with st.expander("Cloud document connectors", expanded=False):
         st.caption(
             "Connect Google Drive, Dropbox, or OneDrive with OAuth. Only files the provider "
-            "allows the app to read are imported; access tokens stay in this browser session."
+            "allows the app to read are imported. The optional background worker stores tokens "
+            "in an encrypted workspace vault."
         )
         provider = st.selectbox(
             "OAuth provider",
@@ -1771,6 +1774,17 @@ def render_connector_sync() -> None:
                             pending["code_verifier"],
                         )
                         st.session_state.connector_oauth_tokens[pending["provider"]] = token
+                        if token_vault_available():
+                            save_connector_token(
+                                get_connector_token_vault_path(),
+                                provider=pending["provider"],
+                                workspace_id=get_storage_workspace_id(),
+                                collection=st.session_state.get(
+                                    "oauth_connector_collection",
+                                    f"{pending['provider']}_sync",
+                                ),
+                                token=token,
+                            )
                         st.session_state.connector_oauth_pending = None
                         st.session_state.connector_oauth_url = None
                         st.query_params.clear()
@@ -1795,7 +1809,7 @@ def render_connector_sync() -> None:
                     st.error(f"OAuth connector sync failed: {error}")
             with st.expander("Scheduled delta sync", expanded=False):
                 schedule_enabled = st.checkbox(
-                    "Enable scheduled sync when this workspace is opened",
+                    "Enable background scheduled sync",
                     value=bool(schedule.get("enabled", False)) if schedule else False,
                     key=f"connector_schedule_enabled_{provider}_{collection}",
                 )
@@ -1816,8 +1830,11 @@ def render_connector_sync() -> None:
                         interval_minutes=schedule_interval,
                         enabled=schedule_enabled,
                         last_sync_at=(schedule or {}).get("last_sync_at", ""),
+                        workspace_id=get_storage_workspace_id(),
                     )
                     st.success("Connector schedule saved.")
+                if schedule and schedule.get("enabled") and not token_vault_available():
+                    st.warning("Set CONNECTOR_TOKEN_ENCRYPTION_KEY to enable background connector sync.")
                 if access_token and schedule and schedule.get("enabled") and sync_is_due(schedule):
                     try:
                         report, changed_count = run_scheduled_connector_sync(provider, access_token, collection, schedule)
@@ -1920,6 +1937,7 @@ def run_scheduled_connector_sync(
             interval_minutes=updated_schedule["interval_minutes"],
             enabled=updated_schedule["enabled"],
             last_sync_at=updated_schedule["last_sync_at"],
+            workspace_id=updated_schedule.get("workspace_id", get_storage_workspace_id()),
         )
     return report, changed_count
 
@@ -2243,6 +2261,10 @@ def get_notifications_path() -> str:
 
 def get_connector_sync_state_path() -> str:
     return os.path.join(get_workspace_root(), CONNECTOR_SYNC_STATE_JSON)
+
+
+def get_connector_token_vault_path() -> str:
+    return os.path.join(get_workspace_root(), CONNECTOR_TOKEN_VAULT_JSON)
 
 
 def get_notification_preferences_path() -> str:
