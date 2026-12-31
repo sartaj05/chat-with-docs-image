@@ -220,6 +220,10 @@ run by a cron service with `python -m scripts.run_scheduled_reports`. Use
 `--dry-run` to inspect due schedules without sending email; SMTP settings must
 be configured before enabling delivery.
 
+Connector providers can send signed event payloads to the included
+`scripts.handle_connector_event` command. The HMAC-SHA256 signature is verified
+before the matching schedule is marked due for a delta sync.
+
 ## Deployment smoke test
 
 ### FastAPI integration service
