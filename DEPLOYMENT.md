@@ -224,6 +224,10 @@ Connector providers can send signed event payloads to the included
 `scripts.handle_connector_event` command. The HMAC-SHA256 signature is verified
 before the matching schedule is marked due for a delta sync.
 
+Run `python -m scripts.backup_restore_drill` to verify an R2 put/get/delete
+round trip. The weekly GitHub Actions workflow runs the same drill when R2
+secrets are configured and stores the JSON result as an artifact.
+
 ## Deployment smoke test
 
 ### FastAPI integration service
