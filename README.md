@@ -18,6 +18,98 @@ streamlit run app.py
 
 For hosting, authentication, secrets, persistence, and launch verification, see [DEPLOYMENT.md](DEPLOYMENT.md). For the API and integration contract, see [API.md](API.md). For the full production implementation plan, see [ROADMAP.md](ROADMAP.md).
 
+## Production deployment checklist
+
+The project is feature-complete for launch. Production deployment requires the
+following infrastructure and secrets to be configured; these values must never be
+committed to Git.
+
+### Required Render services
+
+The included [render.yaml](render.yaml) provisions the Streamlit web service, the
+RQ document-processing worker, PostgreSQL/R2 integration settings, and Redis
+queue. The FastAPI integration service is a separate process and should be added
+as another Render web service using the same repository and Dockerfile:
+
+```text
+Docker command: python -m scripts.api_server
+Health check:   /api/v1/health
+```
+
+The API service must use the same `DATABASE_URL`, `DURABLE_STORAGE_MODE`,
+`VECTOR_DIMENSIONS`, `GOOGLE_API_KEY`, R2 credentials, and `API_KEYS_JSON` as the
+web service. Render provides the API port through `PORT` automatically.
+
+### Required production configuration
+
+Configure these through Render environment variables or secret files:
+
+```text
+GOOGLE_API_KEY=your-real-gemini-key
+DURABLE_STORAGE_MODE=postgres
+DATABASE_URL=your-postgresql-connection-string
+VECTOR_DIMENSIONS=3072
+R2_ENDPOINT_URL=your-r2-endpoint
+R2_BUCKET_NAME=your-r2-bucket
+R2_ACCESS_KEY_ID=your-r2-access-key
+R2_SECRET_ACCESS_KEY=your-r2-secret-key
+REDIS_URL=your-redis-connection-url
+REQUIRE_R2=true
+REQUIRE_REDIS=true
+REQUIRE_GEMINI=true
+REQUIRE_OIDC=true
+ALLOW_LOCAL_AUTH=false
+API_KEYS_JSON={"long-random-key":{"username":"api-user","workspace_id":"api-user","role":"viewer"}}
+```
+
+For connector background sync, generate one stable Fernet key and use it on the
+web service and connector scheduler:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Set the generated value as `CONNECTOR_TOKEN_ENCRYPTION_KEY`. For local account
+verification and password reset, also configure `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, and `APP_BASE_URL`.
+
+### Deploy and verify
+
+Run migrations before the first production start:
+
+```bash
+python -m scripts.migrate
+```
+
+Then run the readiness and HTTP checks from a release machine:
+
+```bash
+python -m scripts.healthcheck
+python -m scripts.deployment_smoke_test --url https://your-app.example.com
+python -m scripts.uptime_monitor --url https://your-app.example.com/_stcore/health
+```
+
+For browser verification, install the optional E2E dependencies and run the
+authenticated flow:
+
+```bash
+python -m pip install -r requirements-e2e.txt
+playwright install chromium
+python -m scripts.deployment_e2e_test \
+  --url https://your-app.example.com \
+  --username smoke-user \
+  --password "$E2E_PASSWORD"
+```
+
+Before announcing the launch, verify: OIDC login/logout, isolated workspaces,
+sample document upload and indexing, search citations, AI chat, export, API
+`/docs`, API-key workspace isolation, background job status, retry/cancel,
+Sentry error delivery, and the uptime alert workflow.
+
+After these deployment checks pass, no additional feature update is required for
+the launch scope. See [DEPLOYMENT.md](DEPLOYMENT.md) for the detailed operational
+guide and [API.md](API.md) for the API contract.
+
 Upload safety limits are configurable through `.env`: uploads default to 50 MB, collection ZIPs to 100 files and 250 MB uncompressed, PDFs to 200 pages, and document processing to 180 seconds. Streamlit's upload cap is set to 50 MB in `.streamlit/config.toml`.
 
 Gemini is the default provider. For offline mode, install Ollama, pull a chat model such as `llama3.2` and an embedding model such as `nomic-embed-text`, then choose `Ollama Offline` inside the app. ML reranking uses `cross-encoder/ms-marco-MiniLM-L-6-v2` and is enabled from the AI settings panel.
