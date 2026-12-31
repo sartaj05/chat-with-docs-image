@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 from chat_with_docs.durable_storage import DurableStorage, DurableStorageError
 from chat_with_docs.job_queue import update_job_progress
 from chat_with_docs.observability import observe_operation, set_observability_context
+from chat_with_docs.pii_redaction import redact_text, scan_pii
 
 
 class StoredUpload(io.BytesIO):
@@ -131,6 +132,18 @@ def _process_document_job(payload: Dict[str, Any], storage: DurableStorage) -> D
 
     if not documents:
         raise RuntimeError("No extractable text was found in the queued files.")
+
+    pii_mode = os.getenv("PII_MODE", "off").strip().lower()
+    if pii_mode in {"scan", "redact"}:
+        for document in documents:
+            if pii_mode == "redact":
+                document.page_content, counts = redact_text(document.page_content)
+                document.metadata["pii_redacted"] = bool(counts)
+            else:
+                counts = scan_pii(document.page_content)
+            if counts:
+                document.metadata["pii_types"] = sorted(counts)
+                document.metadata["pii_counts"] = counts
 
     object_keys = {descriptor["name"]: descriptor["object_key"] for descriptor in descriptors}
     for document in documents:

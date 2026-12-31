@@ -210,6 +210,11 @@ Collection deletion removes PostgreSQL rows and tracked R2 source/export objects
 
 Run the real cleanup daily using the included Render cron service or an equivalent scheduler. Configure retention with `RETENTION_EXPORT_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_USAGE_DAYS`, and `RETENTION_ORPHAN_DAYS`. Keep database and R2 backups enabled separately and test a restore before opening the service publicly.
 
+For sensitive workloads, set `PII_MODE=scan` to annotate extracted chunks with
+detected identifier types, or `PII_MODE=redact` to replace common email, phone,
+SSN, and payment-card patterns before embeddings are created. Review this
+policy with your compliance requirements before enabling it.
+
 ## Deployment smoke test
 
 ### FastAPI integration service
