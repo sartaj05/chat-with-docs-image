@@ -100,6 +100,11 @@ Clients should send an `Idempotency-Key` header when a request may be retried.
 The same key and payload returns the original response without creating another
 job; reusing a key with a different payload returns `409 Conflict`.
 
+Uploads are scanned before object-storage staging. Executable signatures and
+invalid PDF, image, or Office magic bytes are rejected with `422`. Set
+`REQUIRE_MALWARE_SCAN=true` in production and add a managed antivirus or ClamAV
+layer for defence in depth.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,

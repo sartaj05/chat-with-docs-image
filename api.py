@@ -38,6 +38,7 @@ from chat_with_docs.api_idempotency import (
     request_fingerprint,
     save_idempotent_response,
 )
+from chat_with_docs.malware_scan import UploadSecurityError, scan_upload
 
 
 API_VERSION = "v1"
@@ -518,6 +519,11 @@ async def upload_documents(
     validation_errors = streamlit_app.validate_uploaded_files(uploads)
     if validation_errors:
         raise HTTPException(status_code=400, detail=validation_errors)
+    try:
+        for upload in uploads:
+            scan_upload(upload.name, upload.getvalue())
+    except UploadSecurityError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
     clean_idempotency_key = str(idempotency_key or "").strip()
     if clean_idempotency_key:
