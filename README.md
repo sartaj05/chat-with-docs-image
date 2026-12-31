@@ -27,9 +27,9 @@ committed to Git.
 ### Required Render services
 
 The included [render.yaml](render.yaml) provisions the Streamlit web service, the
-RQ document-processing worker, PostgreSQL/R2 integration settings, and Redis
-queue. The FastAPI integration service is a separate process and should be added
-as another Render web service using the same repository and Dockerfile:
+FastAPI integration service, the RQ document-processing worker, PostgreSQL/R2
+integration settings, and Redis queue. The API service runs as a separate Render
+web service using the same repository and Dockerfile:
 
 ```text
 Docker command: python -m scripts.api_server

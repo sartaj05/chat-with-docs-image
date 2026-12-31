@@ -72,6 +72,66 @@ services:
       name: chat-with-docs-data
       mountPath: /app/data
       sizeGB: 1
+  - type: web
+    name: chat-with-docs-api
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python -m scripts.api_server
+    preDeployCommand: python -m scripts.migrate
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: DURABLE_STORAGE_MODE
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: VECTOR_DIMENSIONS
+        value: "3072"
+      - key: R2_ENDPOINT_URL
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_REGION
+        value: auto
+      - key: REQUIRE_R2
+        value: "true"
+      - key: REQUIRE_REDIS
+        value: "true"
+      - key: REQUIRE_GEMINI
+        value: "true"
+      - key: API_KEYS_JSON
+        sync: false
+      - key: API_RATE_LIMIT_PER_MINUTE
+        value: "60"
+      - key: API_MAX_UPLOAD_FILES
+        value: "10"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: chat-with-docs-queue
+          property: connectionString
+      - key: RQ_QUEUE_NAME
+        value: document-processing
+      - key: RQ_MAX_RETRIES
+        value: "2"
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_ENVIRONMENT
+        value: production
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
+      - key: APP_RELEASE
+        value: render-api
+      - key: GEMINI_INPUT_USD_PER_1M
+        sync: false
+      - key: GEMINI_OUTPUT_USD_PER_1M
+        sync: false
   - type: worker
     name: chat-with-docs-worker
     runtime: docker

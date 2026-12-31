@@ -119,7 +119,9 @@ The repository now includes an RQ worker path for OCR, extraction, embeddings, a
 - Cloudflare R2
 - Render Key Value (Redis-compatible)
 
-The included render.yaml defines a web service, a chat-with-docs-worker background worker, and a chat-with-docs-queue Key Value instance. The worker starts with:
+The included render.yaml defines the Streamlit web service, the FastAPI API web
+service, the chat-with-docs-worker background worker, and the
+chat-with-docs-queue Key Value instance. The worker starts with:
 
     python -m scripts.worker
 
@@ -212,7 +214,8 @@ Run the real cleanup daily using the included Render cron service or an equivale
 
 ### FastAPI integration service
 
-Run the API as a separate process or web service alongside Streamlit:
+The included Render blueprint runs the API as a separate web service alongside
+Streamlit. For local development, run:
 
     python -m scripts.api_server
 
