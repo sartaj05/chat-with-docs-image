@@ -1,6 +1,7 @@
 streamlit[auth]>=1.66.0
 fastapi>=0.110,<1
 uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
 psycopg[binary]>=3.2.0
 boto3>=1.35.0
 python-dotenv>=1.0.0

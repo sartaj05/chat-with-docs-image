@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import threading
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Literal, Optional
 
 import streamlit as st
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
@@ -80,6 +81,41 @@ class AnswerResponse(BaseModel):
     workspace_id: str
     answer: str
     sources: List[SourceResult]
+
+
+class UploadResponse(BaseModel):
+    workspace_id: str
+    collection: str
+    status: Literal["queued", "skipped"]
+    job_id: Optional[str] = None
+    accepted_files: List[str] = Field(default_factory=list)
+    duplicate_files: Dict[str, str] = Field(default_factory=dict)
+    message: str
+
+
+class JobResponse(BaseModel):
+    id: str
+    workspace_id: str
+    collection: str
+    status: str
+    progress: int = 0
+    message: str = ""
+    error: Optional[str] = None
+    result: Any = None
+
+
+class JobActionResponse(BaseModel):
+    job_id: str
+    status: str
+    message: str
+
+
+class _ApiUpload(io.BytesIO):
+    def __init__(self, data: bytes, name: str, content_type: str) -> None:
+        super().__init__(data)
+        self.name = name
+        self.type = content_type or "application/octet-stream"
+        self.size = len(data)
 
 
 def _parse_api_keys() -> List[ApiPrincipal]:
@@ -202,7 +238,10 @@ def _source_result(document: Any, fallback_collection: str) -> SourceResult:
 
 app_api = FastAPI(
     title="Chat With Docs API",
-    description="Secure workspace-scoped search, summaries, and document chat.",
+    description=(
+        "Secure workspace-scoped document upload, background processing, search, "
+        "summaries, and document chat."
+    ),
     version=API_VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -259,6 +298,205 @@ def collection_documents(
             "collection": clean_collection,
             "documents": list(files.values())[:limit],
         }
+
+
+def _job_response(principal: ApiPrincipal, job_id: str) -> JobResponse:
+    status_record = streamlit_app.get_job_status(job_id)
+    if status_record.get("status") == "unavailable":
+        raise HTTPException(status_code=503, detail="Background processing is not configured.")
+    if status_record.get("status") == "unknown":
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    meta = status_record.get("meta") or {}
+    owner = str(meta.get("workspace_id", ""))
+    stored_job = None
+    if not owner and streamlit_app.durable_storage.postgres_read_enabled:
+        try:
+            stored_job = streamlit_app.durable_storage.load_processing_job(job_id)
+        except streamlit_app.DurableStorageError:
+            stored_job = None
+        if stored_job:
+            owner = str(stored_job.get("workspace_id", ""))
+            meta = {
+                **meta,
+                "progress": stored_job.get("progress", 0),
+                "message": stored_job.get("message", ""),
+            }
+            status_record = {**status_record, "status": stored_job.get("status", status_record.get("status"))}
+    if not owner or not hmac.compare_digest(owner, str(principal.workspace_id)):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    collection = str(meta.get("collection_name", ""))
+    if not collection and stored_job:
+        collection = str(stored_job.get("collection_name", ""))
+    return JobResponse(
+        id=str(status_record.get("id", job_id)),
+        workspace_id=owner,
+        collection=collection,
+        status=str(status_record.get("status", "unknown")),
+        progress=int(meta.get("progress", 0) or 0),
+        message=str(meta.get("message", "") or ""),
+        error=str(status_record.get("error"))[:2000] if status_record.get("error") else None,
+        result=status_record.get("result"),
+    )
+
+
+@app_api.post(
+    "/api/v1/collections/{collection}/documents/upload",
+    response_model=UploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["documents"],
+)
+async def upload_documents(
+    collection: str,
+    files: List[UploadFile] = File(..., description="PDF, image, DOCX, TXT, CSV, XLSX, or PPTX files"),
+    ai_provider: str = Form(default="Gemini Cloud"),
+    ollama_embedding_model: str = Form(default="nomic-embed-text"),
+    layout_aware_ocr: bool = Form(default=False),
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> UploadResponse:
+    clean_collection = _clean_collection(collection)
+    max_files = max(1, int(os.getenv("API_MAX_UPLOAD_FILES", "10") or 10))
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one file is required.")
+    if len(files) > max_files:
+        raise HTTPException(status_code=413, detail=f"A maximum of {max_files} files may be uploaded per request.")
+    if ai_provider not in {streamlit_app.AI_GEMINI, streamlit_app.AI_OLLAMA}:
+        raise HTTPException(status_code=400, detail="ai_provider must be Gemini Cloud or Ollama Offline.")
+    if not streamlit_app.queue_storage_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Background uploads require REDIS_URL, PostgreSQL, and complete R2 configuration.",
+        )
+
+    uploads: List[_ApiUpload] = []
+    try:
+        for incoming in files:
+            file_name = os.path.basename(str(incoming.filename or "")).strip()
+            if not file_name:
+                raise HTTPException(status_code=400, detail="Every uploaded file needs a filename.")
+            data = await incoming.read(streamlit_app.MAX_UPLOAD_SIZE_BYTES + 1)
+            if len(data) > streamlit_app.MAX_UPLOAD_SIZE_BYTES:
+                raise HTTPException(status_code=413, detail=f"{file_name} exceeds the upload size limit.")
+            uploads.append(_ApiUpload(data, file_name, incoming.content_type or ""))
+    finally:
+        for incoming in files:
+            await incoming.close()
+
+    validation_errors = streamlit_app.validate_uploaded_files(uploads)
+    if validation_errors:
+        raise HTTPException(status_code=400, detail=validation_errors)
+
+    with _workspace_context(principal):
+        duplicate_files = streamlit_app.find_duplicate_uploaded_files(clean_collection, uploads)
+        selected = [upload for upload in uploads if upload.name not in duplicate_files]
+        if not selected:
+            return UploadResponse(
+                workspace_id=principal.workspace_id,
+                collection=clean_collection,
+                status="skipped",
+                duplicate_files=duplicate_files,
+                message="All uploaded files were already indexed; no job was queued.",
+            )
+        try:
+            streamlit_app.durable_storage.enforce_upload_quota(
+                principal.workspace_id,
+                incoming_bytes=sum(upload.size for upload in selected),
+                incoming_jobs=1,
+            )
+        except streamlit_app.QuotaExceeded as error:
+            raise HTTPException(status_code=413, detail=str(error)) from error
+
+        queued_files = []
+        try:
+            for upload in selected:
+                object_key = streamlit_app.persist_uploaded_source(upload, clean_collection)
+                if not object_key:
+                    raise streamlit_app.DurableStorageError(f"Could not stage {upload.name} in object storage.")
+                queued_files.append({
+                    "name": upload.name,
+                    "content_type": upload.type,
+                    "size": upload.size,
+                    "object_key": object_key,
+                })
+            job_id = streamlit_app.enqueue_document_processing({
+                "workspace_id": principal.workspace_id,
+                "collection_name": clean_collection,
+                "files": queued_files,
+                "ai_provider": ai_provider,
+                "ollama_embedding_model": ollama_embedding_model.strip()[:120],
+                "layout_aware_ocr": bool(layout_aware_ocr),
+            })
+        except (streamlit_app.DurableStorageError, RuntimeError) as error:
+            raise HTTPException(status_code=503, detail=f"Could not queue document processing: {error}") from error
+
+        try:
+            streamlit_app.durable_storage.save_processing_job(
+                job_id,
+                principal.workspace_id,
+                clean_collection,
+                "queued",
+                progress=0,
+                message="Waiting for a document worker.",
+            )
+        except streamlit_app.DurableStorageError:
+            # RQ remains the source of truth when a status mirror is briefly unavailable.
+            pass
+        try:
+            streamlit_app.audit_event(
+                "api_documents_queued",
+                username=principal.username,
+                target=clean_collection,
+                details={"job_id": job_id, "file_count": len(queued_files)},
+            )
+        except Exception:
+            pass
+
+    return UploadResponse(
+        workspace_id=principal.workspace_id,
+        collection=clean_collection,
+        status="queued",
+        job_id=job_id,
+        accepted_files=[upload.name for upload in selected],
+        duplicate_files=duplicate_files,
+        message="Files accepted and queued for background processing.",
+    )
+
+
+@app_api.get("/api/v1/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
+def job_status(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobResponse:
+    return _job_response(principal, job_id)
+
+
+@app_api.post("/api/v1/jobs/{job_id}/retry", response_model=JobActionResponse, tags=["jobs"])
+def retry_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobActionResponse:
+    current = _job_response(principal, job_id)
+    if current.status not in {"failed"}:
+        raise HTTPException(status_code=409, detail="Only failed document jobs can be retried.")
+    try:
+        new_job_id = streamlit_app.retry_document_processing(job_id)
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JobActionResponse(
+        job_id=new_job_id,
+        status="queued",
+        message="The failed job was queued again.",
+    )
+
+
+@app_api.post("/api/v1/jobs/{job_id}/cancel", response_model=JobActionResponse, tags=["jobs"])
+def cancel_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobActionResponse:
+    current = _job_response(principal, job_id)
+    if current.status not in {"queued", "processing", "started"}:
+        raise HTTPException(status_code=409, detail="Only queued or active jobs can be cancelled.")
+    try:
+        cancelled_id = streamlit_app.cancel_document_processing(job_id)
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JobActionResponse(
+        job_id=cancelled_id,
+        status="cancelled",
+        message="Document processing job cancelled.",
+    )
 
 
 @app_api.post("/api/v1/search", response_model=SearchResponse, tags=["search"])

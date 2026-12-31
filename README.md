@@ -41,6 +41,7 @@ Implemented feature areas:
 - Production readiness checks, workspace quotas, durable collection deletion, retention, and R2 orphan cleanup.
 - Local account registration, login, logout, isolated workspaces, and persisted chat history.
 - Secure versioned FastAPI REST endpoints for workspace identity, collections, hybrid search, summaries, and document chat, with OpenAPI/Swagger docs.
+- Multipart document upload through the API with R2 staging, duplicate checks, quota enforcement, asynchronous OCR/indexing, job progress, retry, and cancel controls.
 
 Authentication supports local SQLite accounts with PBKDF2 password hashes and Streamlit OIDC. The OIDC flow uses the unnamed `[auth]` provider from `.streamlit/secrets.toml`; deployment configuration is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
 

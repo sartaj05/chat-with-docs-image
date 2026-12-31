@@ -44,6 +44,15 @@ def enqueue_document_processing(payload: Dict[str, Any]) -> str:
         failure_ttl=int(os.getenv("RQ_FAILURE_TTL_SECONDS", "604800")),
         retry=Retry(max=int(os.getenv("RQ_MAX_RETRIES", "2"))),
     )
+    # Keep ownership metadata separate from the job payload so status and
+    # control endpoints can authorize a job without returning document data.
+    job.meta.update({
+        "workspace_id": str(payload.get("workspace_id", "")),
+        "collection_name": str(payload.get("collection_name", "")),
+        "status": "queued",
+        "progress": 0,
+    })
+    job.save_meta()
     return job.id
 
 

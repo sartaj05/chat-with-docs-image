@@ -224,6 +224,9 @@ R2, and AI provider settings as the Streamlit app.
 
 The API is intentionally not mounted into Streamlit's internal WebSocket server;
 deploy it as a separate process so API rate limits and worker scaling are explicit.
+API document uploads additionally require `REDIS_URL`, PostgreSQL durable storage,
+and complete R2 credentials. The API returns a job ID; monitor it with
+`GET /api/v1/jobs/{job_id}` and use the retry/cancel job endpoints as needed.
 
 The repeatable HTTP portion can be run from a release machine:
 

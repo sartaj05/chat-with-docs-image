@@ -65,6 +65,43 @@ Lists collections visible to the API key's workspace.
 Returns a bounded file-level document inventory with file name, type, chunk count,
 and a short preview. It does not return another workspace's data.
 
+### `POST /api/v1/collections/{collection}/documents/upload`
+
+Uploads one or more documents as `multipart/form-data` and queues extraction,
+OCR, embeddings, and indexing in the existing RQ worker. Supported file types are
+PDF, JPG/JPEG/PNG, DOCX, TXT, CSV, XLSX, and PPTX.
+
+Form fields:
+
+- `files`: one or more files
+- `ai_provider`: `Gemini Cloud` or `Ollama Offline`
+- `ollama_embedding_model`: optional Ollama embedding model
+- `layout_aware_ocr`: optional boolean
+
+The endpoint validates size and type, skips duplicate content, enforces workspace
+quotas, stages originals in R2, and returns `202 Accepted` with a `job_id`. It
+returns `503` instead of silently falling back when Redis, PostgreSQL, or R2 is
+not configured.
+
+```json
+{
+  "workspace_id": "alice",
+  "collection": "research",
+  "status": "queued",
+  "job_id": "rq-job-id",
+  "accepted_files": ["contract.pdf"],
+  "duplicate_files": {},
+  "message": "Files accepted and queued for background processing."
+}
+```
+
+### Job control
+
+- `GET /api/v1/jobs/{job_id}` returns progress, status, collection, result, and a
+  bounded error message. Job ownership is checked against the API key workspace.
+- `POST /api/v1/jobs/{job_id}/retry` requeues failed jobs only.
+- `POST /api/v1/jobs/{job_id}/cancel` cancels queued or active jobs only.
+
 ### `POST /api/v1/search`
 
 Searches the selected collection with the app's hybrid retrieval. Set `scope` to
@@ -236,6 +273,7 @@ Required only for the selected deployment features:
 | `SENTRY_DSN` | Optional exception monitoring |
 | `UPTIME_URL` | Health URL for the uptime CLI/workflow |
 | `UPTIME_ALERT_WEBHOOK` | Optional outage/recovery webhook |
+| `API_MAX_UPLOAD_FILES` | Maximum multipart files accepted per upload request |
 
 See [.env.example](.env.example) and [DEPLOYMENT.md](DEPLOYMENT.md) for the full
 configuration and production deployment instructions.
