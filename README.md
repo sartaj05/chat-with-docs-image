@@ -16,7 +16,7 @@ Create `.env` from `.env.example`, then run:
 streamlit run app.py
 ```
 
-For hosting, authentication, secrets, persistence, and launch verification, see [DEPLOYMENT.md](DEPLOYMENT.md). For the full production implementation plan, see [ROADMAP.md](ROADMAP.md).
+For hosting, authentication, secrets, persistence, and launch verification, see [DEPLOYMENT.md](DEPLOYMENT.md). For the API and integration contract, see [API.md](API.md). For the full production implementation plan, see [ROADMAP.md](ROADMAP.md).
 
 Upload safety limits are configurable through `.env`: uploads default to 50 MB, collection ZIPs to 100 files and 250 MB uncompressed, PDFs to 200 pages, and document processing to 180 seconds. Streamlit's upload cap is set to 50 MB in `.streamlit/config.toml`.
 
