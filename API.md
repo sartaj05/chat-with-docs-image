@@ -123,6 +123,10 @@ AI context is protected by `AI_MAX_CONTEXT_CHARS` and `AI_MAX_INPUT_TOKENS`.
 `AI_MAX_ESTIMATED_COST_USD` can enforce a per-request estimated cost ceiling
 when Gemini input/output rates are configured.
 
+Repeated search requests use a bounded, workspace-scoped in-process TTL cache.
+Tune `API_RESPONSE_CACHE_TTL_SECONDS` and `API_RESPONSE_CACHE_MAX_ENTRIES`, or
+set the TTL to `0` to disable expiration.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,

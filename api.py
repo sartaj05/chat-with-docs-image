@@ -41,6 +41,7 @@ from chat_with_docs.api_idempotency import (
 )
 from chat_with_docs.malware_scan import UploadSecurityError, scan_upload
 from chat_with_docs.retention_policies import set_legal_hold
+from chat_with_docs.response_cache import ResponseCache
 
 
 API_VERSION = "v1"
@@ -49,6 +50,10 @@ _workspace_lock = threading.RLock()
 _rate_limit = SlidingWindowRateLimiter(
     max(1, int(os.getenv("API_RATE_LIMIT_PER_MINUTE", "60") or 60)),
     60,
+)
+_response_cache = ResponseCache(
+    ttl_seconds=float(os.getenv("API_RESPONSE_CACHE_TTL_SECONDS", "30") or 30),
+    max_entries=int(os.getenv("API_RESPONSE_CACHE_MAX_ENTRIES", "256") or 256),
 )
 
 
@@ -861,6 +866,10 @@ def cancel_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_k
 @app_api.post("/api/v1/search", response_model=SearchResponse, tags=["search"])
 def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticate_api_key)) -> SearchResponse:
     require_scope(principal, "documents:read")
+    cache_key = _response_cache.key("search", principal.workspace_id, request.model_dump())
+    cached = _response_cache.get(cache_key)
+    if cached is not None:
+        return SearchResponse(**cached)
     clean_collection = _ensure_scope(principal, request.collection, request.scope)
     search_mode = streamlit_app.SEARCH_ALL_COLLECTIONS if request.scope == "workspace" else streamlit_app.SEARCH_CURRENT_COLLECTION
     filters = dict(request.filters)
@@ -882,11 +891,13 @@ def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticat
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail=f"Search unavailable: {error}") from error
-    return SearchResponse(
+    response = SearchResponse(
         workspace_id=principal.workspace_id,
         query=request.query,
         results=[_source_result(document, clean_collection) for document in documents],
     )
+    _response_cache.set(cache_key, response.model_dump())
+    return response
 
 
 @app_api.post("/api/v1/summaries", response_model=AnswerResponse, tags=["AI"])
