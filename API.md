@@ -131,6 +131,11 @@ Admin-scoped keys can call `GET /api/v1/metrics` for low-cardinality API
 counters. Set `METRICS_STORE_FILE` to a durable shared path when running more
 than one web or worker process.
 
+Admin-scoped keys can call `GET /api/v1/sso/status` to validate enterprise OIDC
+or SAML configuration. The application keeps assertion validation with the
+configured identity provider and reports missing deployment values without
+exposing secrets.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,

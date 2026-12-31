@@ -43,6 +43,7 @@ from chat_with_docs.malware_scan import UploadSecurityError, scan_upload
 from chat_with_docs.retention_policies import set_legal_hold
 from chat_with_docs.response_cache import ResponseCache
 from chat_with_docs.metrics_registry import increment as increment_metric, snapshot as metrics_snapshot
+from chat_with_docs.enterprise_sso import enterprise_sso_status
 
 
 API_VERSION = "v1"
@@ -358,6 +359,12 @@ def api_health() -> Dict[str, str]:
 def api_metrics(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, Any]:
     require_scope(principal, "admin:keys")
     return {"workspace_id": principal.workspace_id, "metrics": metrics_snapshot()}
+
+
+@app_api.get("/api/v1/sso/status", tags=["operations"])
+def sso_status(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, Any]:
+    require_scope(principal, "admin:keys")
+    return enterprise_sso_status()
 
 
 @app_api.get("/api/v1/me", tags=["workspace"])
