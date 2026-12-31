@@ -142,6 +142,7 @@ from chat_with_docs.auth_tokens import (
     token_expiry,
     valid_email,
 )
+from chat_with_docs.demo_mode import DEMO_COLLECTION, sample_documents
 
 load_dotenv()
 initialize_observability("web")
@@ -175,6 +176,7 @@ WORKSPACES_DIR = os.path.join(APP_DATA_DIR, "workspaces")
 USERS_FILE = os.path.join(APP_DATA_DIR, "users.json")
 AUTH_DB = os.path.join(APP_DATA_DIR, "auth.db")
 DEFAULT_COLLECTION = "default"
+DEMO_MODE_ENABLED = os.getenv("DEMO_MODE", "true").strip().lower() not in {"0", "false", "no"}
 DOCUMENTS_JSON = "documents.json"
 FILE_METADATA_JSON = "file_metadata.json"
 CHAT_HISTORY_JSON = "chat_history.json"
@@ -2821,6 +2823,72 @@ def create_collection(collection_name: str):
     os.makedirs(get_collection_path(collection_name), exist_ok=True)
     audit_event("collection_created", target=collection_name)
     return collection_name
+
+
+def seed_demo_workspace() -> Tuple[bool, str]:
+    """Load curated sample documents into an isolated demo collection."""
+
+    if not DEMO_MODE_ENABLED:
+        return False, "Demo mode is disabled by DEMO_MODE."
+    documents = []
+    for sample in sample_documents():
+        documents.extend(
+            split_text_with_metadata(
+                sample["text"],
+                {
+                    "file_name": sample["file_name"],
+                    "file_type": sample["file_type"],
+                    "category": sample["category"],
+                    "tags": sample["tags"],
+                    "demo_document": True,
+                    "connector_provider": "local",
+                },
+            )
+        )
+    if not documents:
+        return False, "No demo documents are available."
+
+    provider_error = get_provider_configuration_error()
+    if provider_error:
+        save_documents_json(
+            DEMO_COLLECTION,
+            documents,
+            version_reason="demo-seed",
+        )
+        st.session_state.active_collection = DEMO_COLLECTION
+        audit_event("demo_workspace_seeded", target=DEMO_COLLECTION, details={"indexed": False})
+        return True, "Demo documents loaded. Configure Gemini or Ollama to enable semantic search."
+
+    vector_store = create_faiss_vector_store(
+        DEMO_COLLECTION,
+        documents,
+        version_reason="demo-seed",
+    )
+    if vector_store is None:
+        save_documents_json(
+            DEMO_COLLECTION,
+            documents,
+            version_reason="demo-seed",
+        )
+        st.session_state.active_collection = DEMO_COLLECTION
+        audit_event("demo_workspace_seeded", target=DEMO_COLLECTION, details={"indexed": False})
+        return True, "Demo documents loaded, but indexing is unavailable."
+    st.session_state.active_collection = DEMO_COLLECTION
+    audit_event("demo_workspace_seeded", target=DEMO_COLLECTION, details={"indexed": True})
+    return True, "Demo workspace loaded and indexed."
+
+
+def render_demo_mode() -> None:
+    if not DEMO_MODE_ENABLED:
+        return
+    with st.expander("🎬 Demo mode", expanded=False):
+        st.caption(
+            "Load three safe sample documents into an isolated demo collection to try search, "
+            "citations, summaries, comparison, and document chat without uploading real files."
+        )
+        if st.button("Load sample documents", key="load_demo_workspace", use_container_width=True):
+            success, message = seed_demo_workspace()
+            st.success(message) if success else st.error(message)
 
 
 def delete_collection(collection_name: str):
@@ -6232,6 +6300,7 @@ def main():
         render_connector_sync()
         render_security_controls()
         render_workspace_usage_dashboard()
+        render_demo_mode()
         storage_status = durable_storage.status()
         if storage_status["mode"] != "local":
             st.caption(
