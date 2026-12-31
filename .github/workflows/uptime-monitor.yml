@@ -1,0 +1,25 @@
+name: Uptime monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run health probe and alert
+        env:
+          UPTIME_URL: ${{ secrets.UPTIME_URL }}
+          UPTIME_ALERT_WEBHOOK: ${{ secrets.UPTIME_ALERT_WEBHOOK }}
+        run: |
+          if [ -z "$UPTIME_URL" ]; then
+            echo "UPTIME_URL secret is not configured; skipping probe."
+            exit 0
+          fi
+          python -m scripts.uptime_monitor

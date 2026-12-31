@@ -166,6 +166,20 @@ The application emits structured JSON logs to stdout and records:
 
 Model usage is also written to the app_model_usage PostgreSQL table when durable storage is enabled. Cost values are estimates; set the rates from the provider pricing page and leave them at zero when cost estimation is not configured. Prompts, answers, API keys, and document context are redacted from custom structured logs.
 
+### Uptime alerts
+
+The `scripts.uptime_monitor` command probes the Streamlit health endpoint and can
+send a generic JSON webhook on an outage and on recovery. It suppresses duplicate
+outage alerts during the configured cooldown:
+
+    python -m scripts.uptime_monitor --url https://YOUR_APP_URL/_stcore/health --webhook https://YOUR_WEBHOOK
+
+The included `.github/workflows/uptime-monitor.yml` runs every 15 minutes. Add
+`UPTIME_URL` and, optionally, `UPTIME_ALERT_WEBHOOK` as GitHub Actions secrets.
+Sentry remains the error-monitoring system for application exceptions; configure
+`SENTRY_DSN` on the web and worker services to receive stack traces and release
+context.
+
 ## Readiness checks, quotas, and lifecycle cleanup
 
 `/_stcore/health` confirms that the Streamlit process is running. The repository also includes a dependency readiness command for launch checks:
