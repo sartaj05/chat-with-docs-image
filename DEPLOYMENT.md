@@ -228,6 +228,11 @@ Run `python -m scripts.backup_restore_drill` to verify an R2 put/get/delete
 round trip. The weekly GitHub Actions workflow runs the same drill when R2
 secrets are configured and stores the JSON result as an artifact.
 
+The manual `Staged deployment and rollback gate` workflow validates the build,
+then runs the selected staging validation, canary smoke test, or production
+current/rollback verification. Configure GitHub Environments and their secrets
+before using the workflow; the production environment should require approval.
+
 ## Deployment smoke test
 
 ### FastAPI integration service
