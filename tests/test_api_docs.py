@@ -8,7 +8,7 @@ def test_api_reference_documents_real_integration_surface():
         "run_connector_scheduler",
         "share_links",
         "uptime_monitor",
-        "public REST CRUD API",
+        "versioned FastAPI",
         "CONNECTOR_TOKEN_ENCRYPTION_KEY",
     ):
         assert section in document

@@ -40,6 +40,7 @@ Implemented feature areas:
 - Versioned PostgreSQL migrations with fixed-dimension pgvector storage and an HNSW cosine index.
 - Production readiness checks, workspace quotas, durable collection deletion, retention, and R2 orphan cleanup.
 - Local account registration, login, logout, isolated workspaces, and persisted chat history.
+- Secure versioned FastAPI REST endpoints for workspace identity, collections, hybrid search, summaries, and document chat, with OpenAPI/Swagger docs.
 
 Authentication supports local SQLite accounts with PBKDF2 password hashes and Streamlit OIDC. The OIDC flow uses the unnamed `[auth]` provider from `.streamlit/secrets.toml`; deployment configuration is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
 
@@ -66,6 +67,7 @@ Generated local folders are ignored by Git: `collections/`, `backups/`, `faiss_i
 ## Project structure
 
 - `app.py` - Streamlit application entrypoint.
+- `api.py` - API-key protected FastAPI v1 integration service.
 - `chat_with_docs/` - reusable application modules for storage, retrieval, queueing, observability, security, and workspace features.
 - `scripts/` - deployment, migration, worker, validation, and maintenance commands; run them with `python -m scripts.<name>`.
 - `tests/` - automated tests.

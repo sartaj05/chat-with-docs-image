@@ -210,6 +210,21 @@ Run the real cleanup daily using the included Render cron service or an equivale
 
 ## Deployment smoke test
 
+### FastAPI integration service
+
+Run the API as a separate process or web service alongside Streamlit:
+
+    python -m scripts.api_server
+
+Configure `API_KEYS_JSON` with one long random key per trusted client. The API
+service exposes `/api/v1/health` for its health check and `/docs` for Swagger UI.
+Keep the API key configuration identical to the workspace identity configuration
+used by the deployment. The service uses the same `APP_DATA_DIR`, PostgreSQL,
+R2, and AI provider settings as the Streamlit app.
+
+The API is intentionally not mounted into Streamlit's internal WebSocket server;
+deploy it as a separate process so API rate limits and worker scaling are explicit.
+
 The repeatable HTTP portion can be run from a release machine:
 
 ```bash

@@ -1,9 +1,18 @@
 # API and integration reference
 
-This project is a Streamlit application. The browser UI is the primary product
-surface; it does not currently expose a public REST CRUD API. Streamlit's root
-page uses its internal WebSocket protocol, so external clients should not treat
-the HTML page as a stable REST contract.
+This project is a Streamlit application with a separate, versioned FastAPI
+integration service. The browser UI remains the primary product surface, while
+trusted clients can use the API with an `X-API-Key` header. Streamlit's root page
+uses its internal WebSocket protocol, so external clients should not treat the
+HTML page as a REST contract.
+
+Start the API locally in a second process:
+
+```bash
+python -m scripts.api_server
+```
+
+The default API address is `http://127.0.0.1:8000`.
 
 ## Operational HTTP endpoints
 
@@ -17,6 +26,11 @@ Gemini, or OIDC are configured. Use the readiness command for dependency checks:
 python -m scripts.healthcheck
 ```
 
+### `GET /api/v1/health`
+
+Returns `{"status":"ok","version":"v1"}` and does not require an API key.
+Use it as the API service health check.
+
 ### `GET /`
 
 Returns the Streamlit application shell. Use `scripts.deployment_smoke_test` for
@@ -25,6 +39,82 @@ the supported HTTP smoke check rather than parsing the page manually:
 ```bash
 python -m scripts.deployment_smoke_test --url https://your-app.example.com
 ```
+
+## REST API v1
+
+All endpoints below except `/api/v1/health` require `X-API-Key`:
+
+```http
+X-API-Key: YOUR_CONFIGURED_API_KEY
+```
+
+API keys are configured through `API_KEYS_JSON`. Each key maps to a username,
+workspace ID, and role. The key determines the workspace; clients cannot switch
+workspace by changing a request parameter. Every request is rate-limited by key.
+
+### `GET /api/v1/me`
+
+Returns the authenticated username, workspace ID, role, and API version.
+
+### `GET /api/v1/collections`
+
+Lists collections visible to the API key's workspace.
+
+### `GET /api/v1/collections/{collection}/documents?limit=100`
+
+Returns a bounded file-level document inventory with file name, type, chunk count,
+and a short preview. It does not return another workspace's data.
+
+### `POST /api/v1/search`
+
+Searches the selected collection with the app's hybrid retrieval. Set `scope` to
+`workspace` to search all indexed collections owned by the API key's workspace.
+
+```json
+{
+  "collection": "research",
+  "query": "contract renewal deadline",
+  "limit": 8,
+  "scope": "collection",
+  "filters": {}
+}
+```
+
+The response contains `results` with source file, chunk/page metadata, content
+snippets, scores, and a citation label.
+
+### `POST /api/v1/summaries`
+
+Generates an AI summary using the configured Gemini or Ollama provider. Body:
+
+```json
+{
+  "collection": "research",
+  "instruction": "Summarize the obligations and deadlines.",
+  "topic": "renewal",
+  "length": "medium",
+  "scope": "collection"
+}
+```
+
+### `POST /api/v1/chat`
+
+Answers a question over indexed documents and returns source citations:
+
+```json
+{
+  "collection": "research",
+  "question": "When is the renewal notice due?",
+  "scope": "collection"
+}
+```
+
+The summary and chat endpoints return HTTP `503` when no AI provider or indexed
+documents are available. They do not invent a successful response when the model
+cannot run.
+
+Interactive Swagger and the generated OpenAPI schema are available at `/docs`,
+`/redoc`, and `/openapi.json` on the API service.
 
 ## Python service APIs
 
@@ -152,8 +242,7 @@ configuration and production deployment instructions.
 
 ## Compatibility policy
 
-The current supported integration contract is the health endpoint, the documented
-CLI commands, and the trusted Python service modules above. A future public REST
-API should add explicit versioning, request authentication, workspace authorization,
-pagination, rate limits, and an OpenAPI schema before being exposed to third-party
-clients.
+The supported REST contract is explicitly versioned under `/api/v1`. Future
+breaking changes should use `/api/v2`; existing v1 request and response shapes
+should remain compatible throughout their support window. API keys should be long,
+unique per client, rotated through deployment secrets, and never committed.
