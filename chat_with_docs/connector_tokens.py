@@ -105,13 +105,10 @@ def load_connector_token(
         return None
     wanted = _record_key(provider, workspace_id, collection)
     records = _encrypted_records(path)
-    matching = [
-        record for record in records
-        if record.get("key") == wanted
-    ] or [
-        record for record in records
-        if record.get("provider") == str(provider)
-        and record.get("workspace_id") in {"", str(workspace_id)}
+    matching = [record for record in records if record.get("key") == wanted] or [
+        # The vault file is already scoped to one local workspace directory.
+        # A durable PostgreSQL workspace ID may differ from that folder name.
+        record for record in records if record.get("provider") == str(provider)
     ]
     for record in reversed(matching):
         try:
@@ -136,13 +133,8 @@ def connector_token_expiry(
 
     wanted = _record_key(provider, workspace_id, collection)
     records = _encrypted_records(path)
-    matching = [
-        record for record in records
-        if record.get("key") == wanted
-    ] or [
-        record for record in records
-        if record.get("provider") == str(provider)
-        and record.get("workspace_id") in {"", str(workspace_id)}
+    matching = [record for record in records if record.get("key") == wanted] or [
+        record for record in records if record.get("provider") == str(provider)
     ]
     for record in reversed(matching):
         try:

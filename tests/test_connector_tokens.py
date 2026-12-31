@@ -31,3 +31,9 @@ def test_connector_tokens_are_encrypted_and_round_trip(tmp_path, monkeypatch):
     assert load_connector_token(
         str(path), provider="google_drive", workspace_id="alice", collection="drive"
     ) == token
+    assert load_connector_token(
+        str(path),
+        provider="google_drive",
+        workspace_id="local-folder",
+        collection="custom-collection",
+    ) == token
