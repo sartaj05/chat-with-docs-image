@@ -215,6 +215,11 @@ detected identifier types, or `PII_MODE=redact` to replace common email, phone,
 SSN, and payment-card patterns before embeddings are created. Review this
 policy with your compliance requirements before enabling it.
 
+Scheduled workspace reports are stored in `scheduled_reports.json` and can be
+run by a cron service with `python -m scripts.run_scheduled_reports`. Use
+`--dry-run` to inspect due schedules without sending email; SMTP settings must
+be configured before enabling delivery.
+
 ## Deployment smoke test
 
 ### FastAPI integration service
