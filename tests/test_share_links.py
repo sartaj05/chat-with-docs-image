@@ -41,10 +41,10 @@ def test_share_link_is_hashed_expiring_and_revokeable(tmp_path):
     assert resolve_share_token(links_path, link["token"], now=now) is not None
     assert link["permission"] == "download"
     assert load_shared_document_text(link) == "private body"
-    assert list_share_links(links_path, workspace_id="alice")[0]["share_id"] == link["share_id"]
-    assert list_share_links(links_path, workspace_id="alice")[0]["access_count"] == 1
+    assert list_share_links(links_path, workspace_id="alice", now=now)[0]["share_id"] == link["share_id"]
+    assert list_share_links(links_path, workspace_id="alice", now=now)[0]["access_count"] == 1
     assert record_share_access(links_path, link["share_id"], action="download")
-    assert list_share_links(links_path, workspace_id="alice")[0]["access_count"] == 2
+    assert list_share_links(links_path, workspace_id="alice", now=now)[0]["access_count"] == 2
     assert resolve_share_token(links_path, link["token"], now=now + timedelta(hours=2)) is None
 
     assert revoke_share_link(links_path, link["share_id"])
