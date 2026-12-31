@@ -109,3 +109,41 @@ def test_job_status_is_workspace_scoped(monkeypatch):
     assert owned.status_code == 200
     assert owned.json()["progress"] == 40
     assert foreign.status_code == 404
+
+
+def test_resumable_api_upload_completes_into_the_background_queue(monkeypatch, tmp_path):
+    _configure_api_key(monkeypatch)
+    monkeypatch.setenv("RESUMABLE_UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(api.streamlit_app, "queue_storage_ready", lambda: True)
+    monkeypatch.setattr(api.streamlit_app, "find_duplicate_uploaded_files", lambda _collection, _files: {})
+    monkeypatch.setattr(api.streamlit_app, "persist_uploaded_source", lambda upload, _collection: f"sources/{upload.name}")
+    monkeypatch.setattr(api.streamlit_app.durable_storage, "enforce_upload_quota", lambda *args, **kwargs: {})
+    monkeypatch.setattr(api.streamlit_app.durable_storage, "save_processing_job", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api.streamlit_app, "audit_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api.streamlit_app, "enqueue_document_processing", lambda payload: "resumable-job")
+    client = TestClient(api.app)
+    headers = {"X-API-Key": "test-key"}
+
+    started = client.post(
+        "/api/v1/collections/research/uploads/resumable",
+        headers=headers,
+        json={"file_name": "notes.txt", "total_size": 4, "content_type": "text/plain"},
+    )
+    assert started.status_code == 201
+    session_id = started.json()["session_id"]
+
+    chunk = client.put(
+        f"/api/v1/uploads/resumable/{session_id}/chunks/0",
+        headers={**headers, "Content-Type": "application/octet-stream"},
+        content=b"data",
+    )
+    assert chunk.status_code == 200
+    assert chunk.json()["complete"] is True
+
+    completed = client.post(
+        f"/api/v1/uploads/resumable/{session_id}/complete",
+        headers=headers,
+        json={"ai_provider": "Gemini Cloud"},
+    )
+    assert completed.status_code == 202
+    assert completed.json()["job_id"] == "resumable-job"

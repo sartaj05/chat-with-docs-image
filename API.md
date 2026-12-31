@@ -94,6 +94,20 @@ quotas, stages originals in R2, and returns `202 Accepted` with a `job_id`. It
 returns `503` instead of silently falling back when Redis, PostgreSQL, or R2 is
 not configured.
 
+For large files, use the resumable flow:
+
+1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,
+   `total_size`, optional `checksum_sha256`, and chunk settings.
+2. `PUT /api/v1/uploads/resumable/{session_id}/chunks/{index}` with each raw
+   binary chunk body. Chunks can be retried or sent out of order.
+3. `POST /api/v1/uploads/resumable/{session_id}/complete` after all chunks are
+   acknowledged.
+4. `DELETE /api/v1/uploads/resumable/{session_id}` to abort an unfinished upload.
+
+The server verifies chunk sizes, the final byte count, workspace ownership, and
+the optional SHA-256 checksum before staging the file in the same background job
+queue.
+
 ```json
 {
   "workspace_id": "alice",

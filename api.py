@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Literal, Optional
 
 import streamlit as st
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 
 import app as streamlit_app
 from chat_with_docs.security_controls import SlidingWindowRateLimiter
@@ -24,6 +25,12 @@ from chat_with_docs.api_keys import (
     load_api_key_records,
     resolve_api_key,
     touch_api_key,
+)
+from chat_with_docs.resumable_uploads import (
+    assemble_session,
+    create_session,
+    delete_session,
+    save_chunk,
 )
 
 
@@ -115,6 +122,30 @@ class JobActionResponse(BaseModel):
     job_id: str
     status: str
     message: str
+
+
+class ResumableStartRequest(BaseModel):
+    file_name: str = Field(min_length=1, max_length=255)
+    total_size: int = Field(gt=0)
+    content_type: str = Field(default="application/octet-stream", max_length=200)
+    chunk_size: int = Field(default=5 * 1024 * 1024, ge=64 * 1024, le=20 * 1024 * 1024)
+    checksum_sha256: str = Field(default="", min_length=0, max_length=64)
+
+
+class ResumableSessionResponse(BaseModel):
+    session_id: str
+    collection: str
+    file_name: str
+    chunk_size: int
+    total_chunks: int
+    received_chunks: int = 0
+    status: str = "active"
+
+
+class ResumableCompleteRequest(BaseModel):
+    ai_provider: str = streamlit_app.AI_GEMINI
+    ollama_embedding_model: str = "nomic-embed-text"
+    layout_aware_ocr: bool = False
 
 
 class _ApiUpload(io.BytesIO):
@@ -484,6 +515,119 @@ async def upload_documents(
         duplicate_files=duplicate_files,
         message="Files accepted and queued for background processing.",
     )
+
+
+@app_api.post(
+    "/api/v1/collections/{collection}/uploads/resumable",
+    response_model=ResumableSessionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["documents"],
+)
+def start_resumable_upload(
+    collection: str,
+    request: ResumableStartRequest,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> ResumableSessionResponse:
+    clean_collection = _clean_collection(collection)
+    if request.total_size > streamlit_app.MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds the upload size limit.")
+    file_name = os.path.basename(request.file_name).strip()
+    if not file_name:
+        raise HTTPException(status_code=400, detail="A valid filename is required.")
+    upload_probe = _ApiUpload(b"x", file_name, request.content_type)
+    if streamlit_app.validate_uploaded_files([upload_probe]):
+        # Size validation already happened above; this keeps extension validation
+        # identical to the regular multipart endpoint.
+        errors = streamlit_app.validate_uploaded_files([_ApiUpload(b"x", file_name, request.content_type)])
+        raise HTTPException(status_code=400, detail=errors)
+    if not streamlit_app.queue_storage_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Background uploads require REDIS_URL, PostgreSQL, and complete R2 configuration.",
+        )
+    try:
+        metadata = create_session(
+            workspace_id=principal.workspace_id,
+            collection=clean_collection,
+            file_name=file_name,
+            total_size=request.total_size,
+            content_type=request.content_type,
+            chunk_size=request.chunk_size,
+            checksum_sha256=request.checksum_sha256,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return ResumableSessionResponse(
+        session_id=metadata["session_id"],
+        collection=clean_collection,
+        file_name=file_name,
+        chunk_size=metadata["chunk_size"],
+        total_chunks=metadata["total_chunks"],
+    )
+
+
+@app_api.put("/api/v1/uploads/resumable/{session_id}/chunks/{chunk_index}", tags=["documents"])
+async def upload_resumable_chunk(
+    session_id: str,
+    chunk_index: int,
+    request: Request,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> Dict[str, Any]:
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="Chunk body cannot be empty.")
+    try:
+        return save_chunk(session_id, principal.workspace_id, chunk_index, data)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app_api.post(
+    "/api/v1/uploads/resumable/{session_id}/complete",
+    response_model=UploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["documents"],
+)
+async def complete_resumable_upload(
+    session_id: str,
+    request: Optional[ResumableCompleteRequest] = None,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> UploadResponse:
+    try:
+        metadata, data = assemble_session(session_id, principal.workspace_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        request = request or ResumableCompleteRequest()
+        incoming = UploadFile(
+            file=io.BytesIO(data),
+            filename=metadata["file_name"],
+            headers=Headers({"content-type": metadata.get("content_type", "application/octet-stream")}),
+        )
+        provider = request.ai_provider
+        if provider not in {streamlit_app.AI_GEMINI, streamlit_app.AI_OLLAMA}:
+            raise HTTPException(status_code=400, detail="ai_provider must be Gemini Cloud or Ollama Offline.")
+        result = await upload_documents(
+            metadata["collection"],
+            [incoming],
+            ai_provider=provider,
+            ollama_embedding_model=request.ollama_embedding_model,
+            layout_aware_ocr=request.layout_aware_ocr,
+            principal=principal,
+        )
+        return result
+    finally:
+        delete_session(session_id, principal.workspace_id)
+
+
+@app_api.delete("/api/v1/uploads/resumable/{session_id}", tags=["documents"])
+def abort_resumable_upload(
+    session_id: str,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> Dict[str, Any]:
+    if not delete_session(session_id, principal.workspace_id):
+        raise HTTPException(status_code=404, detail="Upload session not found.")
+    return {"session_id": session_id, "status": "aborted"}
 
 
 @app_api.get("/api/v1/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
