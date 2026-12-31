@@ -127,6 +127,10 @@ Repeated search requests use a bounded, workspace-scoped in-process TTL cache.
 Tune `API_RESPONSE_CACHE_TTL_SECONDS` and `API_RESPONSE_CACHE_MAX_ENTRIES`, or
 set the TTL to `0` to disable expiration.
 
+Admin-scoped keys can call `GET /api/v1/metrics` for low-cardinality API
+counters. Set `METRICS_STORE_FILE` to a durable shared path when running more
+than one web or worker process.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,

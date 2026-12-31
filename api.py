@@ -42,6 +42,7 @@ from chat_with_docs.api_idempotency import (
 from chat_with_docs.malware_scan import UploadSecurityError, scan_upload
 from chat_with_docs.retention_policies import set_legal_hold
 from chat_with_docs.response_cache import ResponseCache
+from chat_with_docs.metrics_registry import increment as increment_metric, snapshot as metrics_snapshot
 
 
 API_VERSION = "v1"
@@ -262,6 +263,7 @@ def authenticate_api_key(api_key: Optional[str] = Depends(API_KEY_HEADER)) -> Ap
         touch_api_key(api_key_store_path(), api_key)
     if not _rate_limit.allow(principal.key_digest):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="API rate limit exceeded.")
+    increment_metric("api.auth.success", workspace=principal.workspace_id)
     return principal
 
 
@@ -350,6 +352,12 @@ app_api = FastAPI(
 @app_api.get("/api/v1/health", tags=["operations"])
 def api_health() -> Dict[str, str]:
     return {"status": "ok", "version": API_VERSION}
+
+
+@app_api.get("/api/v1/metrics", tags=["operations"])
+def api_metrics(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, Any]:
+    require_scope(principal, "admin:keys")
+    return {"workspace_id": principal.workspace_id, "metrics": metrics_snapshot()}
 
 
 @app_api.get("/api/v1/me", tags=["workspace"])
