@@ -62,7 +62,27 @@ def _report_progress(
             )
     except Exception:
         # A database status update must not turn a completed job into a failure.
-        return
+        pass
+    if status in {"completed", "failed", "cancelled"}:
+        try:
+            from chat_with_docs.job_webhooks import emit_job_webhook
+            from rq import get_current_job
+            current_job = get_current_job()
+            emit_job_webhook(
+                f"document_job.{status}",
+                {
+                    "job_id": current_job.id if current_job is not None else "",
+                    "workspace_id": workspace_id,
+                    "collection_name": collection_name,
+                    "status": status,
+                    "progress": progress,
+                    "message": message,
+                    "error": error[:2000] if error else "",
+                },
+            )
+        except Exception:
+            # Webhook delivery must never change the processing outcome.
+            pass
 
 
 def _process_document_job(payload: Dict[str, Any], storage: DurableStorage) -> Dict[str, Any]:

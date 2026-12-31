@@ -230,6 +230,10 @@ deploy it as a separate process so API rate limits and worker scaling are explic
 API document uploads additionally require `REDIS_URL`, PostgreSQL durable storage,
 and complete R2 credentials. The API returns a job ID; monitor it with
 `GET /api/v1/jobs/{job_id}` and use the retry/cancel job endpoints as needed.
+To receive signed lifecycle callbacks, configure `JOB_WEBHOOK_URL` and
+`JOB_WEBHOOK_SECRET` on the worker. Verify the `X-Chat-With-Docs-Signature` header
+as `sha256=<HMAC-SHA256(secret, raw_request_body)>`; the event data contains no
+document text or credentials. Failed deliveries retry up to `JOB_WEBHOOK_MAX_RETRIES`.
 
 The repeatable HTTP portion can be run from a release machine:
 
