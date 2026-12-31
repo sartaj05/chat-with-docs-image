@@ -83,6 +83,11 @@ pagination. Optional filters include `file_type`, `filename_contains`, `category
 `tag`, `date_from`, `date_to`, and `sort_order`. It does not return another
 workspace's data.
 
+Use `POST /api/v1/collections/{collection}/documents/{file_name}/legal-hold` to
+protect a file from deletion, and the matching `DELETE` endpoint to release the
+hold. Legal holds are stored in file metadata and are respected by UI batch
+deletion as well as individual deletion.
+
 ### `POST /api/v1/collections/{collection}/documents/upload`
 
 Uploads one or more documents as `multipart/form-data` and queues extraction,

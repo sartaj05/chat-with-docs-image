@@ -75,6 +75,7 @@ from chat_with_docs.observability import (
 )
 from chat_with_docs.ai_failover import ProviderCircuitBreaker, configured_fallback
 from chat_with_docs.ai_guardrails import guard_ai_request
+from chat_with_docs.retention_policies import is_on_legal_hold
 from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
@@ -3707,6 +3708,8 @@ def rebuild_collection_index(collection_name: str) -> bool:
 
 
 def delete_collection_file(collection_name: str, file_name: str) -> bool:
+    if is_on_legal_hold(load_file_metadata(collection_name).get(file_name, {})):
+        return False
     documents = load_documents_json(collection_name)
     remaining = [doc for doc in documents if doc.metadata.get("file_name") != file_name]
     if len(remaining) == len(documents):
@@ -3725,6 +3728,10 @@ def delete_collection_files(collection_name: str, file_names: Sequence[str]) -> 
     selected = {str(name) for name in file_names if str(name).strip()}
     if not selected:
         return 0
+    registry = load_file_metadata(collection_name)
+    selected = {name for name in selected if not is_on_legal_hold(registry.get(name, {}))}
+    if not selected:
+        return 0
     documents = load_documents_json(collection_name)
     remaining = [doc for doc in documents if doc.metadata.get("file_name") not in selected]
     deleted = len(documents) - len(remaining)
@@ -3734,7 +3741,6 @@ def delete_collection_files(collection_name: str, file_names: Sequence[str]) -> 
         for file_name in selected:
             durable_storage.delete_file_objects(get_storage_workspace_id(), collection_name, file_name)
     save_documents_json(collection_name, remaining, version_reason="batch-delete")
-    registry = load_file_metadata(collection_name)
     for file_name in selected:
         registry.pop(file_name, None)
     save_file_metadata(collection_name, registry)

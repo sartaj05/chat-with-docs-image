@@ -40,6 +40,7 @@ from chat_with_docs.api_idempotency import (
     save_idempotent_response,
 )
 from chat_with_docs.malware_scan import UploadSecurityError, scan_upload
+from chat_with_docs.retention_policies import set_legal_hold
 
 
 API_VERSION = "v1"
@@ -444,6 +445,40 @@ def collection_documents(
             has_more=offset + limit < total,
             documents=records[offset:offset + limit],
         )
+
+
+@app_api.post("/api/v1/collections/{collection}/documents/{file_name:path}/legal-hold", tags=["documents"])
+def enable_legal_hold(
+    collection: str,
+    file_name: str,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> Dict[str, Any]:
+    require_scope(principal, "documents:write")
+    clean_collection = _clean_collection(collection)
+    with _workspace_context(principal):
+        registry = streamlit_app.load_file_metadata(clean_collection)
+        if file_name not in registry:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        registry[file_name] = set_legal_hold(registry[file_name], True, principal.username)
+        streamlit_app.save_file_metadata(clean_collection, registry)
+    return {"collection": clean_collection, "file_name": file_name, "legal_hold": True}
+
+
+@app_api.delete("/api/v1/collections/{collection}/documents/{file_name:path}/legal-hold", tags=["documents"])
+def disable_legal_hold(
+    collection: str,
+    file_name: str,
+    principal: ApiPrincipal = Depends(authenticate_api_key),
+) -> Dict[str, Any]:
+    require_scope(principal, "documents:write")
+    clean_collection = _clean_collection(collection)
+    with _workspace_context(principal):
+        registry = streamlit_app.load_file_metadata(clean_collection)
+        if file_name not in registry:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        registry[file_name] = set_legal_hold(registry[file_name], False, principal.username)
+        streamlit_app.save_file_metadata(clean_collection, registry)
+    return {"collection": clean_collection, "file_name": file_name, "legal_hold": False}
 
 
 def _job_response(principal: ApiPrincipal, job_id: str) -> JobResponse:
