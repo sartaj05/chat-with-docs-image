@@ -62,6 +62,10 @@ python -m scripts.manage_api_keys rotate key_12345678 --expires-days 90
 
 The raw key is printed only during creation/rotation; the store keeps only its
 SHA-256 digest and records expiry, revocation, and last-use timestamps.
+Keys carry least-privilege scopes: `documents:read`, `documents:write`,
+`jobs:read`, `jobs:control`, `ai:use`, and `admin:keys`. Pass `--scope` multiple
+times when creating a key to restrict its permissions; role defaults apply when
+no scope is supplied.
 
 ### `GET /api/v1/me`
 

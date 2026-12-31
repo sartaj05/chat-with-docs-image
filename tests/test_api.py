@@ -24,6 +24,20 @@ def test_api_health_is_public_and_identity_requires_a_key(monkeypatch):
     assert identity.status_code == 200
     assert identity.json()["workspace_id"] == "workspace-a"
     assert identity.json()["role"] == "viewer"
+    assert "documents:read" in identity.json()["scopes"]
+
+
+def test_api_scope_restriction_returns_forbidden(monkeypatch):
+    monkeypatch.setenv(
+        "API_KEYS_JSON",
+        json.dumps({"read-only": {"username": "alice", "workspace_id": "workspace-a", "scopes": ["documents:read"]}}),
+    )
+    response = TestClient(api.app).post(
+        "/api/v1/collections/research/documents/upload",
+        headers={"X-API-Key": "read-only"},
+        files=[("files", ("notes.txt", b"notes", "text/plain"))],
+    )
+    assert response.status_code == 403
 
 
 def test_api_collection_listing_uses_the_api_key_workspace(monkeypatch):

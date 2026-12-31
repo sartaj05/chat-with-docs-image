@@ -13,6 +13,19 @@ from typing import Any, Dict, List, Optional, Tuple
 from chat_with_docs.workspace_features import read_json, write_json
 
 
+ROLE_SCOPES = {
+    "viewer": ("documents:read", "jobs:read"),
+    "editor": ("documents:read", "documents:write", "jobs:read", "jobs:control", "ai:use"),
+    "admin": ("documents:read", "documents:write", "jobs:read", "jobs:control", "ai:use", "admin:keys"),
+    "owner": ("documents:read", "documents:write", "jobs:read", "jobs:control", "ai:use", "admin:keys"),
+}
+
+
+def scopes_for_role(role: str, scopes: Optional[List[str]] = None) -> Tuple[str, ...]:
+    allowed = tuple(str(item).strip() for item in (scopes or ()) if str(item).strip())
+    return tuple(dict.fromkeys(allowed or ROLE_SCOPES.get(str(role).lower(), ROLE_SCOPES["viewer"])))
+
+
 def api_key_store_path() -> str:
     return os.getenv("API_KEY_STORE_FILE", os.path.join(os.getenv("APP_DATA_DIR", "."), "api_keys.json"))
 
@@ -44,6 +57,7 @@ def create_api_key(
     username: str,
     workspace_id: str,
     role: str = "viewer",
+    scopes: Optional[List[str]] = None,
     expires_at: Optional[float] = None,
     raw_key: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
@@ -57,6 +71,7 @@ def create_api_key(
         "username": str(username).strip().lower(),
         "workspace_id": str(workspace_id).strip(),
         "role": clean_role,
+        "scopes": list(scopes_for_role(clean_role, scopes)),
         "created_at": utc_now_iso(),
         "expires_at": expires_at,
         "revoked_at": None,

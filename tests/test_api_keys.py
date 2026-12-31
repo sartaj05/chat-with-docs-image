@@ -33,3 +33,17 @@ def test_api_key_touch_and_revoke(tmp_path):
     assert list_api_keys(str(path))[0]["last_used_at"]
     assert revoke_api_key(str(path), record["key_id"])
     assert resolve_api_key(str(path), raw_key) is None
+
+
+def test_api_key_scopes_default_from_role_and_can_be_restricted(tmp_path):
+    path = tmp_path / "api_keys.json"
+    _, editor = create_api_key(path, username="alice", workspace_id="workspace-a", role="editor")
+    _, restricted = create_api_key(
+        path,
+        username="bob",
+        workspace_id="workspace-b",
+        role="editor",
+        scopes=["documents:read"],
+    )
+    assert "documents:write" in editor["scopes"]
+    assert restricted["scopes"] == ["documents:read"]

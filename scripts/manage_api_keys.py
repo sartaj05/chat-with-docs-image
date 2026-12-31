@@ -23,6 +23,7 @@ def main() -> int:
     create.add_argument("--username", required=True)
     create.add_argument("--workspace-id", required=True)
     create.add_argument("--role", default="viewer", choices=["viewer", "editor", "admin", "owner"])
+    create.add_argument("--scope", action="append", dest="scopes", help="Restrict key to a scope; repeat for multiple scopes")
     create.add_argument("--expires-days", type=int, default=0)
 
     listing = subparsers.add_parser("list")
@@ -43,6 +44,7 @@ def main() -> int:
             username=args.username,
             workspace_id=args.workspace_id,
             role=args.role,
+            scopes=args.scopes,
             expires_at=expires_at,
         )
         print(json.dumps({"api_key": raw_key, **record}, indent=2))
@@ -63,6 +65,7 @@ def main() -> int:
             username=record["username"],
             workspace_id=record["workspace_id"],
             role=record.get("role", "viewer"),
+            scopes=record.get("scopes"),
             expires_at=expires_at,
         )
         print(json.dumps({"api_key": raw_key, **new_record}, indent=2))

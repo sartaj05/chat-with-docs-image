@@ -25,6 +25,7 @@ from chat_with_docs.api_keys import (
     load_api_key_records,
     resolve_api_key,
     touch_api_key,
+    scopes_for_role,
 )
 from chat_with_docs.resumable_uploads import (
     assemble_session,
@@ -57,6 +58,7 @@ class ApiPrincipal:
     workspace_id: str
     role: str
     key_id: str = "env"
+    scopes: tuple[str, ...] = ()
 
 
 class SourceResult(BaseModel):
@@ -200,6 +202,7 @@ def _parse_api_keys() -> List[ApiPrincipal]:
                 workspace_id=str(record.get("workspace_id", "")),
                 role=str(record.get("role", "viewer")),
                 key_id=str(record.get("key_id", "stored")),
+                scopes=scopes_for_role(str(record.get("role", "viewer")), record.get("scopes")),
             )
         )
     raw = os.getenv("API_KEYS_JSON", "").strip()
@@ -227,6 +230,7 @@ def _parse_api_keys() -> List[ApiPrincipal]:
                 workspace_id=workspace_id,
                 role=role,
                 key_id=str(details.get("key_id", "env")),
+                scopes=scopes_for_role(role, details.get("scopes")),
             )
         )
     return principals
@@ -253,6 +257,11 @@ def authenticate_api_key(api_key: Optional[str] = Depends(API_KEY_HEADER)) -> Ap
     if not _rate_limit.allow(principal.key_digest):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="API rate limit exceeded.")
     return principal
+
+
+def require_scope(principal: ApiPrincipal, scope: str) -> None:
+    if scope not in principal.scopes:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"API key lacks required scope: {scope}.")
 
 
 @contextmanager
@@ -338,17 +347,20 @@ def api_health() -> Dict[str, str]:
 
 
 @app_api.get("/api/v1/me", tags=["workspace"])
-def current_identity(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, str]:
+def current_identity(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, Any]:
+    require_scope(principal, "documents:read")
     return {
         "username": principal.username,
         "workspace_id": principal.workspace_id,
         "role": principal.role,
+        "scopes": list(principal.scopes),
         "api_version": API_VERSION,
     }
 
 
 @app_api.get("/api/v1/collections", tags=["workspace"])
 def collections(principal: ApiPrincipal = Depends(authenticate_api_key)) -> Dict[str, Any]:
+    require_scope(principal, "documents:read")
     with _workspace_context(principal):
         return {"workspace_id": principal.workspace_id, "collections": streamlit_app.list_collections()}
 
@@ -371,6 +383,7 @@ def collection_documents(
     sort_order: Literal["Newest first", "Oldest first", "Filename A-Z"] = Query(default="Filename A-Z"),
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> CollectionDocumentsResponse:
+    require_scope(principal, "documents:read")
     clean_collection = _ensure_scope(principal, collection, "collection")
     with _workspace_context(principal):
         documents = streamlit_app.load_documents_json(clean_collection)
@@ -488,6 +501,7 @@ async def upload_documents(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> UploadResponse:
+    require_scope(principal, "documents:write")
     clean_collection = _clean_collection(collection)
     max_files = max(1, int(os.getenv("API_MAX_UPLOAD_FILES", "10") or 10))
     if not files:
@@ -663,6 +677,7 @@ def start_resumable_upload(
     request: ResumableStartRequest,
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> ResumableSessionResponse:
+    require_scope(principal, "documents:write")
     clean_collection = _clean_collection(collection)
     if request.total_size > streamlit_app.MAX_UPLOAD_SIZE_BYTES:
         raise HTTPException(status_code=413, detail="File exceeds the upload size limit.")
@@ -708,6 +723,7 @@ async def upload_resumable_chunk(
     request: Request,
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> Dict[str, Any]:
+    require_scope(principal, "documents:write")
     data = await request.body()
     if not data:
         raise HTTPException(status_code=400, detail="Chunk body cannot be empty.")
@@ -728,6 +744,7 @@ async def complete_resumable_upload(
     request: Optional[ResumableCompleteRequest] = None,
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> UploadResponse:
+    require_scope(principal, "documents:write")
     try:
         metadata, data = assemble_session(session_id, principal.workspace_id)
     except ValueError as error:
@@ -760,6 +777,7 @@ def abort_resumable_upload(
     session_id: str,
     principal: ApiPrincipal = Depends(authenticate_api_key),
 ) -> Dict[str, Any]:
+    require_scope(principal, "documents:write")
     if not delete_session(session_id, principal.workspace_id):
         raise HTTPException(status_code=404, detail="Upload session not found.")
     return {"session_id": session_id, "status": "aborted"}
@@ -767,11 +785,13 @@ def abort_resumable_upload(
 
 @app_api.get("/api/v1/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
 def job_status(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobResponse:
+    require_scope(principal, "jobs:read")
     return _job_response(principal, job_id)
 
 
 @app_api.post("/api/v1/jobs/{job_id}/retry", response_model=JobActionResponse, tags=["jobs"])
 def retry_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobActionResponse:
+    require_scope(principal, "jobs:control")
     current = _job_response(principal, job_id)
     if current.status not in {"failed"}:
         raise HTTPException(status_code=409, detail="Only failed document jobs can be retried.")
@@ -788,6 +808,7 @@ def retry_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_ke
 
 @app_api.post("/api/v1/jobs/{job_id}/cancel", response_model=JobActionResponse, tags=["jobs"])
 def cancel_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_key)) -> JobActionResponse:
+    require_scope(principal, "jobs:control")
     current = _job_response(principal, job_id)
     if current.status not in {"queued", "processing", "started"}:
         raise HTTPException(status_code=409, detail="Only queued or active jobs can be cancelled.")
@@ -804,6 +825,7 @@ def cancel_job(job_id: str, principal: ApiPrincipal = Depends(authenticate_api_k
 
 @app_api.post("/api/v1/search", response_model=SearchResponse, tags=["search"])
 def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticate_api_key)) -> SearchResponse:
+    require_scope(principal, "documents:read")
     clean_collection = _ensure_scope(principal, request.collection, request.scope)
     search_mode = streamlit_app.SEARCH_ALL_COLLECTIONS if request.scope == "workspace" else streamlit_app.SEARCH_CURRENT_COLLECTION
     filters = dict(request.filters)
@@ -834,6 +856,7 @@ def search(request: SearchRequest, principal: ApiPrincipal = Depends(authenticat
 
 @app_api.post("/api/v1/summaries", response_model=AnswerResponse, tags=["AI"])
 def summary(request: SummaryRequest, principal: ApiPrincipal = Depends(authenticate_api_key)) -> AnswerResponse:
+    require_scope(principal, "ai:use")
     clean_collection = _ensure_scope(principal, request.collection, request.scope)
     search_mode = streamlit_app.SEARCH_ALL_COLLECTIONS if request.scope == "workspace" else streamlit_app.SEARCH_CURRENT_COLLECTION
     with _workspace_context(principal):
@@ -855,6 +878,7 @@ def summary(request: SummaryRequest, principal: ApiPrincipal = Depends(authentic
 
 @app_api.post("/api/v1/chat", response_model=AnswerResponse, tags=["AI"])
 def chat(request: ChatRequest, principal: ApiPrincipal = Depends(authenticate_api_key)) -> AnswerResponse:
+    require_scope(principal, "ai:use")
     clean_collection = _ensure_scope(principal, request.collection, request.scope)
     search_mode = streamlit_app.SEARCH_ALL_COLLECTIONS if request.scope == "workspace" else streamlit_app.SEARCH_CURRENT_COLLECTION
     with _workspace_context(principal):
