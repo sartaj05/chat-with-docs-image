@@ -114,6 +114,10 @@ AI requests support provider failover with `AI_PROVIDER_FALLBACK` (for example,
 `AI_PROVIDER_FAILURE_THRESHOLD` and `AI_PROVIDER_COOLDOWN_SECONDS`. A fallback
 is attempted only after the primary operation raises an error.
 
+AI context is protected by `AI_MAX_CONTEXT_CHARS` and `AI_MAX_INPUT_TOKENS`.
+`AI_MAX_ESTIMATED_COST_USD` can enforce a per-request estimated cost ceiling
+when Gemini input/output rates are configured.
+
 For large files, use the resumable flow:
 
 1. `POST /api/v1/collections/{collection}/uploads/resumable` with `file_name`,

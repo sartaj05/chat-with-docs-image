@@ -74,6 +74,7 @@ from chat_with_docs.observability import (
     set_observability_context,
 )
 from chat_with_docs.ai_failover import ProviderCircuitBreaker, configured_fallback
+from chat_with_docs.ai_guardrails import guard_ai_request
 from chat_with_docs.rag_quality import (
     detect_prompt_injection,
     protect_document_content,
@@ -4761,6 +4762,10 @@ def summarize_documents(
     }
     try:
         def generate_summary():
+            guard_ai_request(
+                [user_instruction, *(document.page_content for document in docs)],
+                output_tokens=1024,
+            )
             chain = initialize_summary_chain()
             return chain(
                 {
@@ -4805,6 +4810,10 @@ def answer_user_question(
 
     try:
         def generate_answer():
+            guard_ai_request(
+                [user_question, *(document.page_content for document in docs)],
+                output_tokens=1024,
+            )
             chain = initialize_qa_chain()
             chat_history = get_chat_history(collection_name)
             chat_memory = build_semantic_chat_context(
